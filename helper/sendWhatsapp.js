@@ -1,6 +1,7 @@
 const { uploadToLinode } = require("./uploadToLinode");
 
 const sendOtp = async (phone, otpCode, countryCode = "964") => {
+  let response;
   try {
     const phoneStr = String(phone);
     const formattedPhone = phoneStr.startsWith("0")
@@ -41,7 +42,7 @@ const sendOtp = async (phone, otpCode, countryCode = "964") => {
       },
     };
 
-    const response = await fetch(
+    response = await fetch(
       "https://graph.facebook.com/v20.0/142971062224854/messages",
       {
         method: "POST",
@@ -55,16 +56,21 @@ const sendOtp = async (phone, otpCode, countryCode = "964") => {
 
     const data = await response.json();
 
-    if (data.messages && data.messages[0]?.id) {
-      // console.log(`Message sent successfully with ID: ${data.messages[0].id}`);
-    } else if (data.error) {
-      console.error("API Error:", data.error);
-    }
-
-    return data;
+    return {
+      outcome: response.ok && data?.messages?.[0]?.id
+        ? "whatsapp_accepted"
+        : "whatsapp_rejected",
+      providerStatus: response.status,
+      providerErrorCode: Number.isInteger(data?.error?.code) ? data.error.code : undefined,
+      providerErrorSubcode: Number.isInteger(data?.error?.error_subcode)
+        ? data.error.error_subcode
+        : undefined,
+    };
   } catch (error) {
-    console.error("Error sending WhatsApp message:", error);
-    throw new Error("Failed to send WhatsApp message");
+    const sendError = new Error("Failed to send WhatsApp message");
+    sendError.code = error?.cause?.code ?? error?.code;
+    sendError.providerStatus = response?.status;
+    throw sendError;
   }
 };
 

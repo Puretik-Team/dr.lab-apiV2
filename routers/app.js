@@ -6,6 +6,7 @@ const router = express.Router();
 const prisma = require("../prisma/prismaClient");
 const { sendOtp, sendFileMsg } = require("../helper/sendWhatsapp");
 const { otpLimiter } = require("../middleware/rateLimit");
+const { appAuthLog, recordAuthError } = require("../middleware/appAuthLog");
 const newTestGroups = require("../helper/newTestGroups.json");
 const { uploadToLinode, linodeUrl } = require("../helper/uploadToLinode");
 
@@ -51,35 +52,49 @@ router.put("/update-client", clientAuth, async (req, res) => {
   }
 });
 
-router.post("/register", async (req, res) => {
+router.post("/register", appAuthLog, async (req, res) => {
+  const authLog = res.locals.appAuth;
   const { phone, labName, name, email, address, device, platform, code } =
-    req.body;
+    req.body ?? {};
 
   try {
+    authLog.stage = "lookup_phone";
     const existingPhone = await prisma.client.findUnique({ where: { phone } });
     if (existingPhone) {
+      authLog.clientId = existingPhone.id;
+      authLog.outcome = "phone_already_registered";
       return res.status(400).json({ message: "Phone number already exists" });
     }
 
+    authLog.stage = "recheck_phone";
     const existingUsername = await prisma.client.findUnique({
       where: { phone },
     });
     if (existingUsername) {
+      authLog.outcome = "username_already_registered";
       return res.status(400).json({ message: "Username already exists" });
     }
 
+    authLog.stage = "lookup_device";
     const existingDevice = await prisma.client.findUnique({
       where: { device },
     });
     if (existingDevice) {
+      authLog.outcome = "device_already_registered";
       return res.status(400).json({ message: "Device already registered" });
     }
 
+    authLog.stage = "lookup_free_plan";
     const plan = await prisma.plan.findUnique({
       where: { type: "FREE" },
     });
+    if (!plan) {
+      authLog.outcome = "free_plan_missing";
+      return res.status(500).json({ error: "Could not process registration" });
+    }
 
-    await prisma.client.create({
+    authLog.stage = "create_client";
+    const client = await prisma.client.create({
       data: {
         name,
         labName,
@@ -94,37 +109,47 @@ router.post("/register", async (req, res) => {
       },
     });
 
+    authLog.clientId = client.id;
+    authLog.outcome = "client_created";
     res.status(200).json({
       success: true,
     });
   } catch (error) {
-    console.error("Error during registration:", error);
+    recordAuthError(authLog, error);
     res.status(500).json({ error: "Could not process registration" });
   }
 });
 
-router.post("/verify-otp", async (req, res) => {
+router.post("/verify-otp", appAuthLog, async (req, res) => {
+  const authLog = res.locals.appAuth;
   try {
-    const { otp, phone, device } = req.body;
+    const { otp, phone, device } = req.body ?? {};
     const MASTER_OTP = "000000";
 
     if (!otp || !phone) {
+      authLog.outcome = "missing_phone_or_otp";
       return res
         .status(400)
         .json({ error: "OTP and phone number are required" });
     }
 
+    authLog.stage = "lookup_user";
     const user = await prisma.user.findUnique({
       where: { phone },
     });
 
     if (!user) {
+      authLog.outcome = "user_not_found";
       return res
         .status(400)
         .json({ error: "No registration found for this phone number" });
     }
 
+    authLog.userId = user.id;
+    authLog.clientId = user.clientId;
+    authLog.stage = "validate_otp";
     if (user.otp !== parseInt(otp) && otp !== MASTER_OTP) {
+      authLog.outcome = "invalid_otp";
       return res.status(400).json({ error: "Invalid OTP" });
     }
 
@@ -134,14 +159,17 @@ router.post("/verify-otp", async (req, res) => {
       const diffInMinutes = (currentTime - otpCreationTime) / (1000 * 60);
 
       if (diffInMinutes > 30) {
+        authLog.outcome = "expired_otp";
         return res.status(400).json({
           error: "OTP expired. Please register again.",
         });
       }
     }
 
+    authLog.stage = "lookup_client";
     const client = await prisma.client.findUnique({ where: { id: user.clientId } });
     if (!client) {
+      authLog.outcome = "client_not_found";
       return res.status(400).json({ error: "Client not found for this user" });
     }
 
@@ -149,11 +177,13 @@ router.post("/verify-otp", async (req, res) => {
     // being locked to User.device. Legacy accounts keep the old behavior.
     let deviceRecord = null;
     if (client.syncEnabled && device) {
+      authLog.stage = "check_device";
       const existingDevice = await prisma.device.findUnique({
         where: { clientId_machineId: { clientId: client.id, machineId: device } },
       });
 
       if (existingDevice?.revokedAt) {
+        authLog.outcome = "device_revoked";
         return res.status(403).json({
           error: "This device has been revoked. Contact the account owner.",
         });
@@ -164,12 +194,14 @@ router.post("/verify-otp", async (req, res) => {
           where: { clientId: client.id, revokedAt: null },
         });
         if (activeCount >= client.maxDevices) {
+          authLog.outcome = "device_limit_reached";
           return res.status(403).json({
             error: `Device limit reached (${client.maxDevices}). Revoke another device first.`,
           });
         }
       }
 
+      authLog.stage = "save_device";
       deviceRecord = await prisma.device.upsert({
         where: { clientId_machineId: { clientId: client.id, machineId: device } },
         create: {
@@ -182,6 +214,7 @@ router.post("/verify-otp", async (req, res) => {
       });
     }
 
+    authLog.stage = "update_user";
     if (device) {
       // User.device is @unique — a physical device can only be tied to one
       // account at a time, so verifying OTP on a device that's still
@@ -204,33 +237,41 @@ router.post("/verify-otp", async (req, res) => {
       },
     });
 
+    authLog.stage = "issue_token";
     const token = generateToken(
       updatedUser,
       deviceRecord ? { deviceId: deviceRecord.id } : {}
     );
 
+    authLog.outcome = "otp_verified";
     return res.status(200).json({
       success: true,
       token,
     });
   } catch (error) {
-    console.error("Error verifying OTP:", error);
+    recordAuthError(authLog, error);
     res.status(500).json({ error: "Failed to verify OTP" });
   }
 });
 
-router.post("/resend-otp", otpLimiter, async (req, res) => {
-  const { phone } = req.body;
+router.post("/resend-otp", appAuthLog, otpLimiter, async (req, res) => {
+  const authLog = res.locals.appAuth;
+  const { phone } = req.body ?? {};
 
   try {
+    authLog.stage = "lookup_user";
     const user = await prisma.user.findUnique({
       where: { phone },
     });
 
     if (!user) {
+      authLog.outcome = "user_not_found";
       return res.status(404).json({ error: "Client not found" });
     }
 
+    authLog.userId = user.id;
+    authLog.clientId = user.clientId;
+    authLog.stage = "save_otp";
     const otp = Math.floor(100000 + Math.random() * 900000);
 
     await prisma.user.update({
@@ -244,11 +285,12 @@ router.post("/resend-otp", otpLimiter, async (req, res) => {
       },
     });
 
+    authLog.stage = "send_otp";
     try {
-      await sendOtp(phone, otp, user.code);
-      // console.log(`OTP ${otp} sent to ${phone} via WhatsApp`);
+      Object.assign(authLog, await sendOtp(phone, otp, user.code));
     } catch (whatsappError) {
-      console.error("WhatsApp OTP sending failed:", whatsappError);
+      authLog.outcome = "whatsapp_request_failed";
+      recordAuthError(authLog, whatsappError);
       return res.status(500).json({ error: "Failed to send OTP via WhatsApp" });
     }
 
@@ -257,7 +299,7 @@ router.post("/resend-otp", otpLimiter, async (req, res) => {
       message: "OTP resent successfully",
     });
   } catch (error) {
-    console.error("Error resending OTP:", error);
+    recordAuthError(authLog, error);
     res.status(500).json({ error: "Could not resend OTP" });
   }
 });
@@ -450,11 +492,13 @@ router.post("/user", clientAuth, async (req, res) => {
   }
 });
 
-router.post("/login", otpLimiter, async (req, res) => {
+router.post("/login", appAuthLog, otpLimiter, async (req, res) => {
+  const authLog = res.locals.appAuth;
   const { phone, password, device, platform, code, name, labName, email, address } =
-    req.body;
+    req.body ?? {};
 
   try {
+    authLog.stage = "lookup_user";
     let user = await prisma.user.findUnique({ where: { phone } });
 
     if (!user) {
@@ -462,9 +506,12 @@ router.post("/login", otpLimiter, async (req, res) => {
       // ("Copy to User") or, if neither exists, create a fresh Client + its
       // owner User together — new users for an EXISTING lab are still
       // created only via the admin Dashboard, never here.
+      authLog.stage = "lookup_client";
       const legacyClient = await prisma.client.findUnique({ where: { phone } });
 
       if (legacyClient) {
+        authLog.clientId = legacyClient.id;
+        authLog.stage = "create_owner";
         user = await prisma.user.create({
           data: {
             clientId: legacyClient.id,
@@ -478,13 +525,16 @@ router.post("/login", otpLimiter, async (req, res) => {
             role: "owner",
           },
         });
-        console.log("client_login_attempt : migrated legacy client to user", {
-          clientId: legacyClient.id,
-          userId: user.id,
-          phone,
-        });
+        authLog.accountAction = "existing_client_owner_created";
       } else {
+        authLog.stage = "lookup_free_plan";
         const plan = await prisma.plan.findUnique({ where: { type: "FREE" } });
+        if (!plan) {
+          authLog.outcome = "free_plan_missing";
+          return res.status(500).json({ error: "Could not log in" });
+        }
+
+        authLog.stage = "create_client";
         const newClient = await prisma.client.create({
           data: {
             name: name || phone,
@@ -497,6 +547,8 @@ router.post("/login", otpLimiter, async (req, res) => {
             planId: plan.id,
           },
         });
+        authLog.clientId = newClient.id;
+        authLog.stage = "create_owner";
         user = await prisma.user.create({
           data: {
             clientId: newClient.id,
@@ -509,16 +561,16 @@ router.post("/login", otpLimiter, async (req, res) => {
             role: "owner",
           },
         });
-        console.log("client_login_attempt : created new client + user", {
-          clientId: newClient.id,
-          userId: user.id,
-          phone,
-        });
+        authLog.accountAction = "client_and_owner_created";
       }
     }
 
+    authLog.userId = user.id;
+    authLog.clientId = user.clientId;
+    authLog.stage = "lookup_client";
     const client = await prisma.client.findUnique({ where: { id: user.clientId } });
     if (!client) {
+      authLog.outcome = "client_not_found";
       return res.status(404).json({ error: "Client not found" });
     }
 
@@ -527,6 +579,7 @@ router.post("/login", otpLimiter, async (req, res) => {
     // SAME device (e.g. right after a legacy Client->User migration copied
     // over the old device id) is always allowed — only a genuinely
     // different device is blocked.
+    authLog.stage = "check_device";
     if (
       !client.syncEnabled &&
       user.device &&
@@ -534,19 +587,14 @@ router.post("/login", otpLimiter, async (req, res) => {
       !password &&
       password !== "true"
     ) {
-      console.log("client_login_attempt : error -> already logged in", {
-        success: false,
-        userId: user.id,
-        phone,
-        device: user.device,
-        reason: "Already logged in on another device",
-      });
+      authLog.outcome = "already_logged_in_on_another_device";
       return res.status(400).json({
         error:
           "This account is already logged in from another device. Please log out from the existing device first.",
       });
     }
 
+    authLog.stage = "save_otp";
     const otp = Math.floor(100000 + Math.random() * 900000);
 
     await prisma.user.update({
@@ -560,11 +608,13 @@ router.post("/login", otpLimiter, async (req, res) => {
       },
     });
 
-    await sendOtp(phone, otp, user.code || client.code);
+    authLog.stage = "send_otp";
+    Object.assign(authLog, await sendOtp(phone, otp, user.code || client.code));
 
     res.status(200).json({ success: true });
   } catch (error) {
-    console.error("Error logging in:", error);
+    if (authLog.stage === "send_otp") authLog.outcome = "whatsapp_request_failed";
+    recordAuthError(authLog, error);
     res.status(500).json({ error: "Could not log in" });
   }
 });
