@@ -53,6 +53,7 @@ model Client {
   devices          Device[]
   users            User[]
   usersWithHomeHere User[]    @relation("UserHomeClient")
+  payments         Payment[]
 }
 
 model Device {
@@ -112,6 +113,7 @@ model Plan {
   Active     Boolean   @default(true)
   clients    Client[]
   invoices   Invoice[]
+  payments   Payment[]
 }
 
 model Invoice {
@@ -318,6 +320,34 @@ model SyncTestToPackage {
 
   @@unique([clientId, uuid])
   @@index([clientId, serverUpdatedAt])
+}
+
+// An online plan payment (Wayl checkout). One row per attempt: created
+// "pending" with the link, "paid" once Wayl confirms it (then invoiceId is the
+// invoice it issued). See helper/payments.js.
+model Payment {
+  id          Int       @id @default(autoincrement())
+  clientId    Int
+  planId      Int
+  // Our id for the attempt, sent to Wayl as referenceId.
+  reference   String    @unique
+  // What was asked for (IQD), fixed when the link is made. Each payment buys one month.
+  amount      Int
+  // pending | paid | cancelled (by the payer) | failed | error (paid on Wayl but the renewal failed — see note)
+  status      String    @default("pending")
+  waylId      String?
+  url         String?
+  // What Wayl reports once paid (Card, ZainCash…).
+  method      String?
+  invoiceId   Int?
+  note        String?
+  createdAt   DateTime  @default(now())
+  paidAt      DateTime?
+  updatedAt   DateTime  @updatedAt
+  Client      Client    @relation(fields: [clientId], references: [id])
+  Plan        Plan      @relation(fields: [planId], references: [id])
+
+  @@index([clientId, createdAt])
 }
 
 enum InvoiceType {
