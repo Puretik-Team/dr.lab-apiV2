@@ -36,6 +36,9 @@ async function payablePlans(clientId) {
   });
 }
 
+/** Thrown inside the renewal when the lab already owns the full system. */
+class AlreadyOwned extends Error {}
+
 /** Wayl links live an hour; one is reused only while it has a good while left. */
 const REUSE_FOR_MS = 50 * 60 * 1000;
 /** Attempts younger than this are checked with Wayl before a new one is made. */
@@ -155,18 +158,22 @@ async function settlePayment(reference, clientId) {
     await prisma.$transaction(async (tx) => {
       const client = await tx.client.findUnique({
         where: { id: p.clientId },
-        select: { planId: true, expiredAt: true },
+        select: { planId: true, expiredAt: true, Plan: { select: { type: true } } },
       });
       const plan = await tx.plan.findUnique({ where: { id: p.planId }, select: { type: true } });
+
+      // The lab already owns the full system (e.g. a cancelled subscription attempt that went through
+      // late, after it bought PAID): never downgrade it. The money is kept on record for a refund.
+      if (client.Plan?.type === "PAID") throw new AlreadyOwned();
+
       let expiredAt = null; // PAID: the full system, owned — no expiry
       if (plan.type !== "PAID") {
-        // Renewing the same plan early stacks on the time left; a new plan (or an expired one) starts today.
+        // A subscription still running (any subscription plan) gets the month added on top of the days
+        // left; nothing running (FREE, expired, no date) starts today.
         const now = dayjs();
-        const base =
-          client.planId === p.planId && client.expiredAt && dayjs(client.expiredAt).isAfter(now)
-            ? dayjs(client.expiredAt)
-            : now;
-        expiredAt = base.add(MONTHS, "month").toDate();
+        const running =
+          client.Plan?.type === "SUBSCRIPTION" && client.expiredAt && dayjs(client.expiredAt).isAfter(now);
+        expiredAt = (running ? dayjs(client.expiredAt) : now).add(MONTHS, "month").toDate();
       }
       await tx.client.update({ where: { id: p.clientId }, data: { planId: p.planId, expiredAt } });
       const invoice = await tx.invoice.create({
@@ -179,11 +186,18 @@ async function settlePayment(reference, clientId) {
     });
     return "paid";
   } catch (e) {
-    // Paid on Wayl but not renewed: flag it for the admin rather than lose it.
-    console.error("[payments] paid but renewal failed", p.reference, e);
+    // Paid on Wayl but not applied: flag it for the admin rather than lose it.
+    const owned = e instanceof AlreadyOwned;
+    if (owned) console.warn("[payments] paid after the lab already owned the full system — refund", p.reference);
+    else console.error("[payments] paid but renewal failed", p.reference, e);
     await prisma.payment.update({
       where: { id: p.id },
-      data: { status: "error", note: String(e.message).slice(0, 300) },
+      data: {
+        status: "error",
+        note: owned
+          ? "REFUND: paid after the lab already owned the full system — plan left unchanged"
+          : String(e.message).slice(0, 300),
+      },
     });
     return "error";
   }
