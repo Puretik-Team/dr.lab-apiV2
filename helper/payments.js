@@ -89,6 +89,9 @@ async function canRenew(user) {
 
 /** Thrown inside the renewal when the lab already owns the full system. */
 class AlreadyOwned extends Error {}
+/** The note on such a payment ("error": paid, nothing applied) — how the screens tell it from a failure. */
+const ALREADY_OWNED_NOTE = "Paid after the lab already owned the full system — plan left unchanged";
+const isAlreadyOwned = (payment) => payment?.note === ALREADY_OWNED_NOTE;
 
 /** An earlier link could not be closed on Wayl, so no new one is made (it could be paid too). */
 class StillOpen extends Error {
@@ -329,7 +332,7 @@ async function settlePayment(reference, clientId) {
       console.warn("[payments] paid after the lab already owned the full system", p.reference);
       await prisma.payment.update({
         where: { id: p.id },
-        data: { status: "error", note: "Paid after the lab already owned the full system — plan left unchanged" },
+        data: { status: "error", note: ALREADY_OWNED_NOTE },
       });
       return "error";
     }
@@ -455,4 +458,5 @@ module.exports = {
   closeOpenAttempts,
   isOwner,
   canRenew,
+  isAlreadyOwned,
 };

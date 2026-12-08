@@ -3,7 +3,7 @@ const clientAuth = require("../middleware/clientAuth");
 const adminAuth = require("../middleware/adminAuth");
 const prisma = require("../prisma/prismaClient");
 const { waylReady, validSignature } = require("../helper/wayl");
-const { payablePlans, startPayment, settlePayment, cancelPayment, isOwner } = require("../helper/payments");
+const { payablePlans, startPayment, settlePayment, cancelPayment, isOwner, isAlreadyOwned } = require("../helper/payments");
 
 /* Online plan renewal through Wayl. Mounted at /api/payment.
  *
@@ -14,7 +14,8 @@ const { payablePlans, startPayment, settlePayment, cancelPayment, isOwner } = re
  *   POST /wayl/cancel/:ref    (app)   the payer cancelled → { status, screen, final, client }
  *
  * Every decision is made here; the app only shows the screen it is given. Payment screens:
- *   waiting | cancelled | failed | error | paidMonthly | paidFull — final = the app stops waiting.
+ *   waiting | cancelled | failed | error | ownedAlready | paidMonthly | paidFull — final = the app stops waiting.
+ *   ownedAlready: paid after the lab already owned the full version (nothing applied, the team follows up).
  *   GET  /wayl/return                 where Wayl sends the browser after paying (a plain page)
  *   POST /wayl/webhook                Wayl's callback — see waylWebhook, mounted in index.js before express.json
  *   GET  /all                 (admin) payment attempts, newest first; ?attention=1 → only the ones the team
@@ -41,7 +42,7 @@ function origin(req) {
 
 const OWNER_ONLY = { error: "Only the lab owner can pay", code: "OWNER_ONLY", screen: "ownerOnly" };
 
-const FINAL = ["paidMonthly", "paidFull", "failed", "error"];
+const FINAL = ["paidMonthly", "paidFull", "failed", "error", "ownedAlready"];
 
 /** The screen for a payment in this status. On a cancel, a link Wayl had already closed reads as cancelled. */
 async function paymentScreen(reference, status, { cancelling = false } = {}) {
@@ -51,6 +52,10 @@ async function paymentScreen(reference, status, { cancelling = false } = {}) {
       select: { Plan: { select: { type: true } } },
     });
     return p?.Plan?.type === "PAID" ? "paidFull" : "paidMonthly";
+  }
+  if (status === "error") {
+    const p = await prisma.payment.findUnique({ where: { reference: String(reference) }, select: { note: true } });
+    return isAlreadyOwned(p) ? "ownedAlready" : "error";
   }
   if (status === "failed" && cancelling) return "cancelled";
   return { pending: "waiting", cancelled: "cancelled", failed: "failed", error: "error" }[status] || "waiting";
@@ -162,6 +167,7 @@ const RETURN_TEXT = {
   cancelled: ["أُلغيت الدفعة", "لم يُسحب أي مبلغ. يمكنك إغلاق هذه الصفحة والعودة إلى تطبيق Dr.Lab."],
   failed: ["لم تكتمل الدفعة", "لم يُسحب أي مبلغ. يمكنك المحاولة مرة أخرى من تطبيق Dr.Lab."],
   error: ["استلمنا دفعتك", "حصل تأخير في تفعيل باقتك وسيكمله فريقنا. ارجع إلى تطبيق Dr.Lab."],
+  ownedAlready: ["لديك النسخة الكاملة مسبقاً", "لم تُضف هذه الدفعة إلى حسابك لأنك تملك النسخة الكاملة. سيتواصل معك فريقنا."],
   pending: ["دفعتك قيد المعالجة", "ارجع إلى تطبيق Dr.Lab — سيتحدّث حسابك تلقائياً خلال دقائق."],
 };
 
@@ -180,12 +186,14 @@ router.get("/wayl/return", async (req, res) => {
   } else {
     status = "failed";
   }
-  if (status === "paid") {
-    // Say what was bought: one month of subscription, or the full system.
+  if (status === "paid" || status === "error") {
+    // Say what was bought (one month of subscription, or the full system), or that it wasn't applied
+    // because the lab already owned the full system.
     const p = await prisma.payment
-      .findUnique({ where: { reference }, select: { Plan: { select: { type: true } } } })
+      .findUnique({ where: { reference }, select: { note: true, Plan: { select: { type: true } } } })
       .catch(() => null);
-    if (p?.Plan?.type === "PAID") status = "paidFull";
+    if (status === "paid" && p?.Plan?.type === "PAID") status = "paidFull";
+    if (status === "error" && isAlreadyOwned(p)) status = "ownedAlready";
   }
   const [title, text] = RETURN_TEXT[status] || RETURN_TEXT.pending;
   res
