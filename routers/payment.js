@@ -8,12 +8,14 @@ const { payablePlans, startPayment, settlePayment, cancelPayment } = require("..
 /* Online plan renewal through Wayl. Mounted at /api/payment.
  *
  *   GET  /plans               (app)   plans the lab can buy + whether online payment is open to it
+ *                                     (+ canPay: only the lab's owner can pay — start and cancel are owner-only)
  *   POST /wayl/start          (app)   { planId } → { reference, url } — the app opens url in the browser
  *   GET  /wayl/status/:ref    (app)   settles with Wayl and returns { status, client }
  *   POST /wayl/cancel/:ref    (app)   the payer cancelled → { status: "cancelled" | "paid" | … , client }
  *   GET  /wayl/return                 where Wayl sends the browser after paying (a plain page)
  *   POST /wayl/webhook                Wayl's callback — see waylWebhook, mounted in index.js before express.json
- *   GET  /all                 (admin) payment attempts, newest first
+ *   GET  /all                 (admin) payment attempts, newest first; ?attention=1 → only the ones the team
+ *                                     must handle (paid on Wayl but not applied)
  */
 
 const router = express.Router();
@@ -34,6 +36,21 @@ function origin(req) {
   return `${req.protocol}://${host}`;
 }
 
+/**
+ * Only the lab's owner pays. Read from the database (not the token, which keeps the role it was issued
+ * with). Legacy tokens (before staff accounts existed) are the owner, as everywhere else.
+ */
+async function isOwner(user) {
+  if (user.isLegacyToken) return true;
+  const u = await prisma.user.findUnique({
+    where: { id: Number(user.id) },
+    select: { role: true, clientId: true },
+  });
+  return !!u && u.role === "owner" && u.clientId === Number(user.clientId);
+}
+
+const OWNER_ONLY = { error: "Only the lab owner can pay", code: "OWNER_ONLY" };
+
 const clientView = (clientId) =>
   prisma.client.findUnique({
     where: { id: clientId },
@@ -43,8 +60,12 @@ const clientView = (clientId) =>
 router.get("/plans", clientAuth, async (req, res) => {
   try {
     const clientId = parseInt(req.user.clientId);
-    const [plans, client] = await Promise.all([payablePlans(clientId), clientView(clientId)]);
-    res.json({ enabled: waylReady(clientId), plans, client });
+    const [plans, client, canPay] = await Promise.all([
+      payablePlans(clientId),
+      clientView(clientId),
+      isOwner(req.user),
+    ]);
+    res.json({ enabled: waylReady(clientId), canPay, plans, client });
   } catch (error) {
     console.error("Error fetching payment plans:", error);
     res.status(500).json({ error: "Could not fetch plans" });
@@ -53,6 +74,12 @@ router.get("/plans", clientAuth, async (req, res) => {
 
 router.post("/wayl/start", clientAuth, async (req, res) => {
   const clientId = parseInt(req.user.clientId);
+  try {
+    if (!(await isOwner(req.user))) return res.status(403).json(OWNER_ONLY);
+  } catch (error) {
+    console.error("[payment start] owner check", error);
+    return res.status(500).json({ error: "Could not open the payment page, try again shortly" });
+  }
   if (!waylReady(clientId)) {
     return res.status(400).json({ error: "Online payment is not available yet, please contact us" });
   }
@@ -66,6 +93,12 @@ router.post("/wayl/start", clientAuth, async (req, res) => {
   } catch (error) {
     if (error.message === "bad plan") {
       return res.status(400).json({ error: "This plan can't be paid online" });
+    }
+    if (error.code === "OWNS_FULL") {
+      return res.status(400).json({ error: "You already own the full version", code: "OWNS_FULL" });
+    }
+    if (error.code === "STILL_OPEN") {
+      return res.status(409).json({ error: "An earlier payment is still open, try again in a minute", code: "STILL_OPEN" });
     }
     console.error("[payment start]", error);
     res.status(502).json({ error: "Could not open the payment page, try again shortly" });
@@ -93,6 +126,7 @@ router.get("/wayl/status/:reference", clientAuth, async (req, res) => {
 router.post("/wayl/cancel/:reference", clientAuth, async (req, res) => {
   const clientId = parseInt(req.user.clientId);
   try {
+    if (!(await isOwner(req.user))) return res.status(403).json(OWNER_ONLY);
     const status = await cancelPayment(req.params.reference, clientId);
     if (!status) return res.status(404).json({ error: "Payment not found" });
     res.json({ status, client: await clientView(clientId) });
@@ -177,8 +211,11 @@ router.get("/all", adminAuth, async (req, res) => {
   try {
     const take = Math.min(parseInt(req.query.take) || 50, 200);
     const skip = parseInt(req.query.skip) || 0;
+    // attention=1: paid on Wayl but not applied (the team looks at it by hand).
+    const where = req.query.attention ? { status: "error" } : {};
     const [payments, total] = await Promise.all([
       prisma.payment.findMany({
+        where,
         take,
         skip,
         orderBy: { createdAt: "desc" },
@@ -187,7 +224,7 @@ router.get("/all", adminAuth, async (req, res) => {
           Plan: { select: { id: true, name: true, type: true } },
         },
       }),
-      prisma.payment.count(),
+      prisma.payment.count({ where }),
     ]);
     res.json({ payments, total });
   } catch (error) {

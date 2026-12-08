@@ -1,7 +1,7 @@
 const crypto = require("crypto");
 const dayjs = require("dayjs");
 const prisma = require("../prisma/prismaClient");
-const { createLink, linkStatus, invalidateLink } = require("./wayl");
+const { LINK_TTL_MS, createLink, linkStatus, invalidateLink, invalidateIfPending } = require("./wayl");
 
 /* Online plan renewal (Wayl). Two steps, both safe to repeat:
  *
@@ -20,30 +20,90 @@ const MIN_AMOUNT = 1000;
 const MONTHS = 1;
 
 /**
+ * Where one more month of subscription takes this lab: a subscription still running gets it added on top of
+ * the days left (from = its current end date); nothing running (FREE, expired, no date) starts today
+ * (from = null). The one rule for both the renewal itself and the date the app shows before paying.
+ */
+function nextExpiry(client, now = dayjs()) {
+  const running =
+    client?.Plan?.type === "SUBSCRIPTION" && client.expiredAt && dayjs(client.expiredAt).isAfter(now);
+  return {
+    from: running ? client.expiredAt : null,
+    until: (running ? dayjs(client.expiredAt) : now).add(MONTHS, "month").toDate(),
+  };
+}
+
+/**
  * Plans this lab can buy online: active, not FREE, priced at or above the gateway minimum.
  * A lab that already owns the full system (PAID) has nothing left to buy. A lab that has ever been
  * invoiced for a monthly subscription is not offered the one-time full system: it renews monthly.
+ * Subscription plans carry { from, until } (see nextExpiry) for the app to show.
  */
 async function payablePlans(clientId) {
   const client = await prisma.client.findUnique({
     where: { id: clientId },
-    select: { Plan: { select: { type: true } } },
+    select: { expiredAt: true, Plan: { select: { type: true } } },
   });
-  if (!client || client.Plan?.type === "PAID") return [];
+  if (!client) return [];
+  if (client.Plan?.type === "PAID") {
+    // Nothing to buy — and no link left open from before it owned the full system.
+    closeOpenAttempts(clientId).catch((e) => console.error("[payments] could not close open links", clientId, e));
+    return [];
+  }
   const subscribedBefore = await prisma.invoice.findFirst({
     where: { clientId, Plan: { type: "SUBSCRIPTION" } },
     select: { id: true },
   });
   const types = subscribedBefore ? ["SUBSCRIPTION"] : ["SUBSCRIPTION", "PAID"];
-  return prisma.plan.findMany({
+  const plans = await prisma.plan.findMany({
     where: { Active: true, type: { in: types }, price: { gte: MIN_AMOUNT } },
     select: { id: true, name: true, type: true, price: true, printLimit: true },
     orderBy: { price: "asc" },
   });
+  const next = nextExpiry(client);
+  return plans.map((p) => (p.type === "SUBSCRIPTION" ? { ...p, ...next } : p));
 }
 
 /** Thrown inside the renewal when the lab already owns the full system. */
 class AlreadyOwned extends Error {}
+
+/** An earlier link could not be closed on Wayl, so no new one is made (it could be paid too). */
+class StillOpen extends Error {
+  constructor() {
+    super("An earlier payment link is still open");
+    this.code = "STILL_OPEN";
+  }
+}
+
+/** The lab already owns the full system: there is nothing left to pay for. */
+class OwnsFull extends Error {
+  constructor() {
+    super("The lab already owns the full system");
+    this.code = "OWNS_FULL";
+  }
+}
+
+/** A paid payment whose renewal failed is retried this many times (webhook retries, app polls) before it is
+ *  left as "error" for the team. */
+const MAX_TRIES = 8;
+
+/** Any id for our advisory locks, so they can't collide with someone else's. */
+const LOCK_NS = 7351;
+
+/**
+ * Runs fn while holding a per-lab lock (a Postgres advisory lock, so it holds across API processes too):
+ * two pay requests from the same lab — two PCs, a double click — run one after the other, and the second
+ * one finds the first one's link instead of making another.
+ */
+function withClientLock(clientId, fn) {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LOCK_NS}::int, ${clientId}::int)`;
+      return fn();
+    },
+    { maxWait: 15_000, timeout: 120_000 }
+  );
+}
 
 /** Wayl links live an hour; one is reused only while it has a good while left. */
 const REUSE_FOR_MS = 50 * 60 * 1000;
@@ -53,10 +113,23 @@ const RECENT_MS = 2 * 60 * 60 * 1000;
 /**
  * Returns { reference, url, amount, reused } — or { alreadyPaid: true, reference } when a recent attempt
  * turns out to be paid already. Guards against paying twice: an earlier attempt (even one the payer
- * cancelled a second too late) that went through is reported instead of charging again, and pressing pay
- * twice gets the same open link back, not a second one. Cancelled attempts are never reused.
+ * cancelled a second too late) that went through is reported instead of charging again, pressing pay
+ * twice (or on two PCs) gets the same open link back, not a second one, and no new link is made while an
+ * older one could still be paid (StillOpen). Cancelled attempts are never reused.
  */
-async function startPayment(clientId, planId, origin) {
+function startPayment(clientId, planId, origin) {
+  return withClientLock(clientId, () => startLocked(clientId, planId, origin));
+}
+
+async function startLocked(clientId, planId, origin) {
+  // A lab that owns the full system can never pay again: refuse before anything else, and close any link
+  // it still has open from before (an admin upgrade, a full-system purchase on another PC).
+  const owner = await prisma.client.findUnique({ where: { id: clientId }, select: { Plan: { select: { type: true } } } });
+  if (owner?.Plan?.type === "PAID") {
+    await closeOpenAttempts(clientId);
+    throw new OwnsFull();
+  }
+
   const recent = await prisma.payment.findMany({
     where: {
       clientId,
@@ -65,16 +138,18 @@ async function startPayment(clientId, planId, origin) {
     },
     orderBy: { createdAt: "desc" },
   });
-  for (const r of recent) {
-    let status = r.status;
-    try {
-      status = await settlePayment(r.reference, clientId);
-    } catch (e) {
-      console.error("[payments] could not check", r.reference, e.message); // Wayl unreachable: treat as pending
-    }
-    if (status === "paid" || status === "error") return { alreadyPaid: true, reference: r.reference };
-    r.status = status;
-  }
+  // All checked with Wayl at once, not one after another.
+  const statuses = await Promise.all(
+    recent.map((r) =>
+      settlePayment(r.reference, clientId).catch((e) => {
+        console.error("[payments] could not check", r.reference, e.message); // treat as pending
+        return r.status;
+      })
+    )
+  );
+  const paid = recent.find((r, i) => statuses[i] === "paid" || statuses[i] === "error");
+  if (paid) return { alreadyPaid: true, reference: paid.reference };
+  recent.forEach((r, i) => (r.status = statuses[i]));
 
   const plan = (await payablePlans(clientId)).find((p) => p.id === Number(planId));
   if (!plan) throw new Error("bad plan");
@@ -91,12 +166,13 @@ async function startPayment(clientId, planId, origin) {
   if (open) return { reference: open.reference, url: open.url, amount: open.amount, reused: true };
 
   // Any other link still open (another plan, or too old to reuse) is closed on Wayl first, so only one
-  // attempt can ever be paid.
-  for (const r of recent) {
-    if (r.status !== "pending") continue;
-    const status = await closeAttempt(r.reference, "Replaced by a new attempt");
-    if (status === "paid" || status === "error") return { alreadyPaid: true, reference: r.reference };
-  }
+  // attempt can ever be paid. One that can't be closed blocks the new link: better "try again in a
+  // minute" than two links the payer could both pay.
+  const closing = recent.filter((r) => r.status === "pending");
+  const closed = await Promise.all(closing.map((r) => closeAttempt(r.reference, "Replaced by a new attempt")));
+  const paidMeanwhile = closing.find((r, i) => closed[i] === "paid" || closed[i] === "error");
+  if (paidMeanwhile) return { alreadyPaid: true, reference: paidMeanwhile.reference };
+  if (closed.includes("open")) throw new StillOpen();
 
   const client = await prisma.client.findUnique({
     where: { id: clientId },
@@ -160,8 +236,12 @@ async function settlePayment(reference, clientId) {
     return (await prisma.payment.findUnique({ where: { id: p.id }, select: { status: true } }))?.status;
   }
 
+  let boughtFull = false;
   try {
     await prisma.$transaction(async (tx) => {
+      // Lock the lab's row: two payments of the same lab settling at once go one after the other, so the
+      // second sees the first one's plan and end date (no lost month, no downgrade after buying PAID).
+      await tx.$queryRaw`SELECT id FROM "Client" WHERE id = ${p.clientId} FOR UPDATE`;
       const client = await tx.client.findUnique({
         where: { id: p.clientId },
         select: { planId: true, expiredAt: true, Plan: { select: { type: true } } },
@@ -169,18 +249,12 @@ async function settlePayment(reference, clientId) {
       const plan = await tx.plan.findUnique({ where: { id: p.planId }, select: { type: true } });
 
       // The lab already owns the full system (e.g. a cancelled subscription attempt that went through
-      // late, after it bought PAID): never downgrade it. The money is kept on record for a refund.
+      // late, after it bought PAID): never downgrade it. The payment stays on record.
       if (client.Plan?.type === "PAID") throw new AlreadyOwned();
 
-      let expiredAt = null; // PAID: the full system, owned — no expiry
-      if (plan.type !== "PAID") {
-        // A subscription still running (any subscription plan) gets the month added on top of the days
-        // left; nothing running (FREE, expired, no date) starts today.
-        const now = dayjs();
-        const running =
-          client.Plan?.type === "SUBSCRIPTION" && client.expiredAt && dayjs(client.expiredAt).isAfter(now);
-        expiredAt = (running ? dayjs(client.expiredAt) : now).add(MONTHS, "month").toDate();
-      }
+      // PAID: the full system, owned — no expiry. SUBSCRIPTION: one more month (see nextExpiry).
+      const expiredAt = plan.type === "PAID" ? null : nextExpiry(client).until;
+      boughtFull = plan.type === "PAID";
       await tx.client.update({ where: { id: p.clientId }, data: { planId: p.planId, expiredAt } });
       const invoice = await tx.invoice.create({
         data: { clientId: p.clientId, planId: p.planId, type: "UPDATE", price: p.amount },
@@ -190,44 +264,75 @@ async function settlePayment(reference, clientId) {
         data: { invoiceId: invoice.id, note: `Wayl ${p.reference}${s.method ? ` · ${s.method}` : ""}` },
       });
     });
+    // Owns the full system now: any other link of this lab that could still be paid is closed at once.
+    if (boughtFull) {
+      closeOpenAttempts(p.clientId).catch((e) => console.error("[payments] could not close open links", p.clientId, e));
+    }
     return "paid";
   } catch (e) {
-    // Paid on Wayl but not applied: flag it for the admin rather than lose it.
-    const owned = e instanceof AlreadyOwned;
-    if (owned) console.warn("[payments] paid after the lab already owned the full system — refund", p.reference);
-    else console.error("[payments] paid but renewal failed", p.reference, e);
+    if (e instanceof AlreadyOwned) {
+      // Final: nothing to apply. Left as "error" for the team to see.
+      console.warn("[payments] paid after the lab already owned the full system", p.reference);
+      await prisma.payment.update({
+        where: { id: p.id },
+        data: { status: "error", note: "Paid after the lab already owned the full system — plan left unchanged" },
+      });
+      return "error";
+    }
+    // Paid on Wayl but not applied (a database hiccup…). Usually temporary: hand the claim back so the next
+    // webhook retry or app poll applies it, and throw so the webhook answers non-2xx (Wayl retries).
+    const tries = (Number(/^RETRY (\d+)/.exec(p.note || "")?.[1]) || 0) + 1;
+    const message = String(e.message).slice(0, 250);
+    if (tries < MAX_TRIES) {
+      console.error(`[payments] paid but renewal failed (try ${tries}/${MAX_TRIES}), will retry`, p.reference, e);
+      await prisma.payment.update({
+        where: { id: p.id },
+        data: { status: p.status, paidAt: null, method: null, note: `RETRY ${tries}: ${message}` },
+      });
+      throw new Error(`Renewal failed, will retry: ${message}`);
+    }
+    // Still failing: stop retrying and leave it for the team (GET /api/payment/all?attention=1).
+    console.error("[payments] ATTENTION: paid but renewal failed for good — apply it by hand", p.reference, e);
     await prisma.payment.update({
       where: { id: p.id },
-      data: {
-        status: "error",
-        note: owned
-          ? "REFUND: paid after the lab already owned the full system — plan left unchanged"
-          : String(e.message).slice(0, 300),
-      },
+      data: { status: "error", note: `FAILED after ${tries} tries: ${message}` },
     });
     return "error";
   }
 }
 
 /**
- * Closes a pending attempt: invalidates its link on Wayl (nobody can pay it after that), then marks the
- * row "cancelled". If Wayl refuses because the link was paid a moment ago, that payment is recorded
- * instead. Returns the row's status.
+ * Closes a pending attempt so nobody can pay it any more, then marks the row "cancelled". Returns the row's
+ * status, or "open" when the link could still be paid: Wayl didn't answer or didn't close it (the payer may
+ * be paying right now — "Processing"). A link paid a moment ago is recorded instead ("paid").
  */
 async function closeAttempt(reference, note) {
+  const p = await prisma.payment.findUnique({ where: { reference } });
+  if (!p || p.status !== "pending") return p?.status ?? null;
+
+  let link = null;
   try {
-    await invalidateLink(reference);
-  } catch (e) {
-    let status = null;
-    try {
-      status = await settlePayment(reference);
-    } catch (err) {
-      // Wayl unreachable: fall through and cancel on our side.
+    // Closes it only if unpaid, and tells us its state either way.
+    link = await invalidateIfPending(reference);
+    // In case Wayl's "pending" doesn't cover a link nobody has opened yet: close that one outright.
+    if (link.open && link.status !== "Processing") {
+      await invalidateLink(reference);
+      link = await linkStatus(reference);
     }
-    if (status && status !== "pending") return status;
-    // The link stays open until it expires (an hour); a payment made on it is still recorded by the webhook.
-    console.error("[payments] could not invalidate", reference, e.message);
+  } catch (e) {
+    console.error("[payments] could not close", reference, e.message);
+    link = await linkStatus(reference).catch(() => null);
   }
+
+  if (link?.paid) {
+    // Paid a moment ago: record it, never cancel it.
+    const status = await settlePayment(reference).catch(() => null);
+    return status === "paid" || status === "error" ? status : "open";
+  }
+  // Dead when Wayl says it can't be paid any more, or when it has expired anyway (a few minutes' margin).
+  const expired = Date.now() - new Date(p.createdAt).getTime() > LINK_TTL_MS + 5 * 60 * 1000;
+  if (!expired && (!link || link.open)) return "open";
+
   const done = await prisma.payment.updateMany({
     where: { reference, status: "pending" },
     data: { status: "cancelled", note },
@@ -237,8 +342,29 @@ async function closeAttempt(reference, note) {
 }
 
 /**
+ * Closes every link of this lab that could still be paid. Called once the lab owns the full system (bought
+ * online, or set by an admin): from then on no payment of it must go through. A link that can't be closed
+ * right now is tried again on the lab's next /plans or pay request.
+ */
+async function closeOpenAttempts(clientId, note = "Closed: the lab owns the full system") {
+  const open = await prisma.payment.findMany({
+    where: { clientId, status: "pending" },
+    select: { reference: true },
+  });
+  return Promise.all(
+    open.map((r) =>
+      closeAttempt(r.reference, note).catch((e) => {
+        console.error("[payments] could not close", r.reference, e.message);
+        return "open";
+      })
+    )
+  );
+}
+
+/**
  * The payer cancelled. Asks Wayl first: if it was paid after all it is recorded ("paid"); otherwise the
  * link is invalidated on Wayl and the attempt marked "cancelled" — it can't be paid or offered again.
+ * "pending" means the link couldn't be closed (Wayl didn't answer): nothing changed.
  */
 async function cancelPayment(reference, clientId) {
   reference = String(reference || "");
@@ -252,7 +378,16 @@ async function cancelPayment(reference, clientId) {
     status = p && (!clientId || p.clientId === clientId) ? p.status : null;
   }
   if (status !== "pending") return status;
-  return closeAttempt(reference, "Cancelled by the payer");
+  const closed = await closeAttempt(reference, "Cancelled by the payer");
+  // Couldn't close the link: it is still pending, and still watched (the app keeps polling).
+  return closed === "open" ? "pending" : closed;
 }
 
-module.exports = { MIN_AMOUNT, payablePlans, startPayment, settlePayment, cancelPayment };
+module.exports = {
+  MIN_AMOUNT,
+  payablePlans,
+  startPayment,
+  settlePayment,
+  cancelPayment,
+  closeOpenAttempts,
+};

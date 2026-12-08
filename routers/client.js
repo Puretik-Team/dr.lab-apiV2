@@ -3,6 +3,7 @@ const adminAuth = require("../middleware/adminAuth");
 const bcrypt = require("bcryptjs");
 const prisma = require("../prisma/prismaClient");
 const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
+const { closeOpenAttempts } = require("../helper/payments");
 
 const router = express.Router();
 
@@ -192,6 +193,11 @@ router.put("/:id", adminAuth, async (req, res) => {
     });
 
     // console.log(updatedClient);
+
+    // Set to the full system: close any online payment link it still has open, so it can't be paid.
+    if (type && plan?.type === "PAID") {
+      closeOpenAttempts(updatedClient.id).catch((e) => console.error("[client update] close payment links", e));
+    }
 
     res.status(200).json({ message: "Client updated!" });
   } catch (error) {

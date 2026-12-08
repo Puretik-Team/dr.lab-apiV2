@@ -12,7 +12,7 @@ const crypto = require("crypto");
  *                        so test mode is never open to every lab). ISDEV=true allows any lab.
  *
  * Docs: https://wayl.io/docs — POST /api/v1/links, GET /api/v1/links/{referenceId},
- *       POST /api/v1/links/{referenceId}/invalidate.
+ *       POST /api/v1/links/{referenceId}/invalidate, POST /api/v1/links/{referenceId}/invalidate-if-pending.
  */
 
 const BASE = "https://api.thewayl.com";
@@ -22,6 +22,12 @@ const env = () => (String(process.env.WAYL_ENV || "").trim() === "live" ? "live"
 const PAID = ["Complete", "Delivered"];
 /** Statuses that mean it will never be paid. */
 const CLOSED = ["Cancelled", "Rejected", "Returned"];
+/** Statuses that mean it can still be paid ("Processing" = the payer is paying right now). */
+const OPEN = ["Created", "Pending", "Processing"];
+
+/** How long a link stays payable — sent to Wayl as linkExpiresIn. */
+const LINK_EXPIRES_IN = "1h";
+const LINK_TTL_MS = 60 * 60 * 1000;
 
 const waylLive = () => env() === "live";
 
@@ -41,7 +47,7 @@ function waylReady(clientId) {
   return ids.includes(Number(clientId));
 }
 
-async function call(path, { method = "GET", body } = {}) {
+async function call(path, { method = "GET", body, timeout = 20_000 } = {}) {
   const token = String(process.env.WAYL_TOKEN || "").trim();
   if (!token) throw new Error("WAYL_TOKEN is not set");
   const res = await fetch(BASE + path, {
@@ -51,7 +57,7 @@ async function call(path, { method = "GET", body } = {}) {
       ...(body && { "Content-Type": "application/json" }),
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(timeout),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -79,28 +85,47 @@ async function createLink({ referenceId, total, label, redirectionUrl, webhookUr
       // Both required by Wayl (despite the docs) — waylReady() checks the secret is set.
       webhookUrl,
       webhookSecret: secret,
-      linkExpiresIn: "1h",
+      linkExpiresIn: LINK_EXPIRES_IN,
     },
   });
   return { id: d?.id || null, url: d?.url };
 }
 
-/** The link's state: { paid, closed, status, method, completedAt }. */
-async function linkStatus(referenceId) {
-  const d = await call(`/api/v1/links/${encodeURIComponent(referenceId)}`);
+/** { paid, closed, open, status, method, completedAt } from a link as Wayl returns it. */
+function readLink(d) {
   const status = d?.status || "";
   return {
     paid: PAID.includes(status),
     closed: CLOSED.includes(status),
+    open: OPEN.includes(status),
     status,
     method: d?.paymentMethod || null,
     completedAt: d?.completedAt || null,
   };
 }
 
+/** The link's state (see readLink). Short timeout: callers treat "no answer" as "still pending". */
+async function linkStatus(referenceId) {
+  return readLink(await call(`/api/v1/links/${encodeURIComponent(referenceId)}`, { timeout: 10_000 }));
+}
+
 /** Closes an unpaid link on Wayl: nobody can pay it after this. Throws if Wayl refuses (e.g. it was just paid). */
 async function invalidateLink(referenceId) {
-  await call(`/api/v1/links/${encodeURIComponent(referenceId)}/invalidate`, { method: "POST" });
+  await call(`/api/v1/links/${encodeURIComponent(referenceId)}/invalidate`, { method: "POST", timeout: 10_000 });
+}
+
+/**
+ * Closes the link only if it is still unpaid; otherwise leaves it as it is and still succeeds.
+ * Either way returns the link's state after the call (see readLink), so a paid link is never mistaken
+ * for a closed one.
+ */
+async function invalidateIfPending(referenceId) {
+  return readLink(
+    await call(`/api/v1/links/${encodeURIComponent(referenceId)}/invalidate-if-pending`, {
+      method: "POST",
+      timeout: 10_000,
+    })
+  );
 }
 
 /** Is this webhook really from Wayl? HMAC-SHA256 of the raw body with our secret, hex, constant-time. */
@@ -113,4 +138,13 @@ function validSignature(rawBody, signature) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-module.exports = { waylLive, waylReady, createLink, linkStatus, invalidateLink, validSignature };
+module.exports = {
+  LINK_TTL_MS,
+  waylLive,
+  waylReady,
+  createLink,
+  linkStatus,
+  invalidateLink,
+  invalidateIfPending,
+  validSignature,
+};
