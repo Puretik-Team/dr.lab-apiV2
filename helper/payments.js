@@ -114,19 +114,49 @@ const MAX_TRIES = 8;
 const LOCK_NS = 7351;
 
 /**
- * Runs fn while holding a per-lab lock (a Postgres advisory lock, so it holds across API processes too):
- * two pay requests from the same lab — two PCs, a double click — run one after the other, and the second
- * one finds the first one's link instead of making another.
+ * The one moment two pay requests of the same lab (two PCs, a double click) must not overlap: deciding
+ * whether a new attempt may be made, and reserving its row. Held for milliseconds under a per-lab Postgres
+ * advisory lock (works across API processes) — never while waiting on Wayl, so it can't tie up the
+ * database connections other requests need.
+ * Returns { existing } (that plan's link is already open: hand it back) or { created } (our new row). An
+ * attempt still being made by an overlapping request — whatever the plan — is refused (StillOpen).
  */
-function withClientLock(clientId, fn) {
+function reserveAttempt(clientId, plan) {
   return prisma.$transaction(
     async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LOCK_NS}::int, ${clientId}::int)`;
-      return fn();
+      const live = (
+        await tx.payment.findMany({ where: { clientId, status: "pending" }, orderBy: { createdAt: "desc" } })
+      ).filter(
+        (r) =>
+          Date.now() - new Date(r.createdAt).getTime() < LINK_TTL_MS + 5 * 60 * 1000 &&
+          (r.url || beingMade(r)) // a link that was never made (a crash mid-request) is closed separately
+      );
+      const same = live.find(
+        (r) =>
+          r.url &&
+          r.planId === plan.id &&
+          r.amount === plan.price &&
+          Date.now() - new Date(r.createdAt).getTime() < REUSE_FOR_MS
+      );
+      if (same) return { existing: same };
+      // Another attempt is still open — being made right now by an overlapping request (any plan), or
+      // another plan's: one at a time.
+      if (live.length) throw new StillOpen();
+      const reference = `dl-${clientId}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+      return {
+        created: await tx.payment.create({ data: { clientId, planId: plan.id, reference, amount: plan.price } }),
+      };
     },
-    { maxWait: 15_000, timeout: 120_000 }
+    { maxWait: 5_000, timeout: 10_000 }
   );
 }
+
+const reuse = (r) => ({ reference: r.reference, url: r.url, amount: r.amount, reused: true });
+
+/** A reserved attempt whose link is still being made by another request (it gets one within seconds). */
+const MAKING_MS = 2 * 60 * 1000;
+const beingMade = (r) => r.status === "pending" && !r.url && Date.now() - new Date(r.createdAt).getTime() < MAKING_MS;
 
 /** Wayl links live an hour; one is reused only while it has a good while left. */
 const REUSE_FOR_MS = 50 * 60 * 1000;
@@ -140,11 +170,7 @@ const RECENT_MS = 2 * 60 * 60 * 1000;
  * twice (or on two PCs) gets the same open link back, not a second one, and no new link is made while an
  * older one could still be paid (StillOpen). Cancelled attempts are never reused.
  */
-function startPayment(clientId, planId, origin) {
-  return withClientLock(clientId, () => startLocked(clientId, planId, origin));
-}
-
-async function startLocked(clientId, planId, origin) {
+async function startPayment(clientId, planId, origin) {
   // A lab that owns the full system can never pay again: refuse before anything else, and close any link
   // it still has open from before (an admin upgrade, a full-system purchase on another PC).
   const owner = await prisma.client.findUnique({ where: { id: clientId }, select: { Plan: { select: { type: true } } } });
@@ -177,16 +203,18 @@ async function startLocked(clientId, planId, origin) {
   const plan = (await payablePlans(clientId)).find((p) => p.id === Number(planId));
   if (!plan) throw new Error("bad plan");
 
-  // Same plan, still open on Wayl, fresh enough: hand back that link instead of making another.
+  // Same plan, its link already open on Wayl, fresh enough: hand back that link instead of making another.
+  // (One still being made by an overlapping request has no link yet: refused below as still open.)
   const open = recent.find(
     (r) =>
       r.status === "pending" &&
+      r.url &&
       r.planId === plan.id &&
       r.amount === plan.price &&
-      r.url &&
       Date.now() - new Date(r.createdAt).getTime() < REUSE_FOR_MS
   );
-  if (open) return { reference: open.reference, url: open.url, amount: open.amount, reused: true };
+  if (open) return reuse(open);
+  if (recent.some(beingMade)) throw new StillOpen();
 
   // Any other link still open (another plan, or too old to reuse) is closed on Wayl first, so only one
   // attempt can ever be paid. One that can't be closed blocks the new link: better "try again in a
@@ -197,13 +225,16 @@ async function startLocked(clientId, planId, origin) {
   if (paidMeanwhile) return { alreadyPaid: true, reference: paidMeanwhile.reference };
   if (closed.includes("open")) throw new StillOpen();
 
+  // Reserve the new attempt (a short lock: a request that overlapped with this one either gets this
+  // attempt's link or is refused — never a second link).
+  const reserved = await reserveAttempt(clientId, plan);
+  if (reserved.existing) return reuse(reserved.existing);
+  const payment = reserved.created;
+  const reference = payment.reference;
+
   const client = await prisma.client.findUnique({
     where: { id: clientId },
     select: { labName: true, name: true },
-  });
-  const reference = `dl-${clientId}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
-  const payment = await prisma.payment.create({
-    data: { clientId, planId: plan.id, reference, amount: plan.price },
   });
 
   try {
@@ -343,8 +374,12 @@ async function closeAttempt(reference, note) {
       link = await linkStatus(reference);
     }
   } catch (e) {
-    console.error("[payments] could not close", reference, e.message);
-    link = await linkStatus(reference).catch(() => null);
+    // Wayl has no such link: it was never made (the request stopped before Wayl answered) — nothing to pay.
+    if (e.status === 404 && !p.url) link = { paid: false, open: false, closed: true, status: "NotFound" };
+    else {
+      console.error("[payments] could not close", reference, e.message);
+      link = await linkStatus(reference).catch(() => null);
+    }
   }
 
   if (link?.paid) {

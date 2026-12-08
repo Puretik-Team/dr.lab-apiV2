@@ -62,7 +62,7 @@ async function call(path, { method = "GET", body, timeout = 20_000 } = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     console.error("[wayl]", method, path, res.status, JSON.stringify(data).slice(0, 400));
-    throw new Error(data?.message || `Wayl ${res.status}`);
+    throw Object.assign(new Error(data?.message || `Wayl ${res.status}`), { status: res.status });
   }
   return data?.data;
 }
