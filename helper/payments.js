@@ -21,7 +21,8 @@ const MONTHS = 1;
 
 /**
  * Plans this lab can buy online: active, not FREE, priced at or above the gateway minimum.
- * A lab that already owns the full system (PAID) has nothing left to buy.
+ * A lab that already owns the full system (PAID) has nothing left to buy. A lab that has ever been
+ * invoiced for a monthly subscription is not offered the one-time full system: it renews monthly.
  */
 async function payablePlans(clientId) {
   const client = await prisma.client.findUnique({
@@ -29,8 +30,13 @@ async function payablePlans(clientId) {
     select: { Plan: { select: { type: true } } },
   });
   if (!client || client.Plan?.type === "PAID") return [];
+  const subscribedBefore = await prisma.invoice.findFirst({
+    where: { clientId, Plan: { type: "SUBSCRIPTION" } },
+    select: { id: true },
+  });
+  const types = subscribedBefore ? ["SUBSCRIPTION"] : ["SUBSCRIPTION", "PAID"];
   return prisma.plan.findMany({
-    where: { Active: true, type: { not: "FREE" }, price: { gte: MIN_AMOUNT } },
+    where: { Active: true, type: { in: types }, price: { gte: MIN_AMOUNT } },
     select: { id: true, name: true, type: true, price: true, printLimit: true },
     orderBy: { price: "asc" },
   });

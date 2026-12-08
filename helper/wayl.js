@@ -3,6 +3,8 @@ const crypto = require("crypto");
 /* Wayl (wayl.io) — the only file that talks to the payment gateway.
  *
  * Env (server only, never in git):
+ *   WAYL_ENABLED         "false" turns online payment off for every lab (new payments only: payments already
+ *                        started still finish and are recorded). Unset or anything else = on.
  *   WAYL_TOKEN           merchant API token (X-WAYL-AUTHENTICATION)
  *   WAYL_WEBHOOK_SECRET  our own random secret (10+ chars); Wayl signs webhooks with it (HMAC-SHA256 of the raw body)
  *   WAYL_ENV             "live" to take real money. Anything else (or unset) = "test".
@@ -23,8 +25,9 @@ const CLOSED = ["Cancelled", "Rejected", "Returned"];
 
 const waylLive = () => env() === "live";
 
-/** Can this lab pay online? Live: yes. Test mode: only listed test clients (or local work, ISDEV=true). */
+/** Can this lab pay online? Off when WAYL_ENABLED=false. Live: yes. Test mode: only listed test clients (or local work, ISDEV=true). */
 function waylReady(clientId) {
+  if (String(process.env.WAYL_ENABLED || "").trim().toLowerCase() === "false") return false;
   if (
     !String(process.env.WAYL_TOKEN || "").trim() ||
     String(process.env.WAYL_WEBHOOK_SECRET || "").trim().length < 10
