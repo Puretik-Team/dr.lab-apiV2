@@ -106,9 +106,9 @@ class OwnsFull extends Error {
   }
 }
 
-/** A paid payment whose renewal failed is retried this many times (webhook retries, app polls) before it is
- *  left as "error" for the team. */
-const MAX_TRIES = 8;
+/** A paid payment whose renewal failed keeps being retried (webhook retries, app polls) for this long after
+ *  the first failure — a database blip heals by itself — before it is left as "error" for the team. */
+const RETRY_FOR_MS = 60 * 60 * 1000;
 
 /** Any id for our advisory locks, so they can't collide with someone else's. */
 const LOCK_NS = 7351;
@@ -335,21 +335,23 @@ async function settlePayment(reference, clientId) {
     }
     // Paid on Wayl but not applied (a database hiccup…). Usually temporary: hand the claim back so the next
     // webhook retry or app poll applies it, and throw so the webhook answers non-2xx (Wayl retries).
-    const tries = (Number(/^RETRY (\d+)/.exec(p.note || "")?.[1]) || 0) + 1;
+    // Retried by time, not by count: the app checks every few seconds, so a count would run out in a minute.
+    const since = new Date(/^RETRY since (\S+):/.exec(p.note || "")?.[1] || Date.now());
+    const failingFor = Date.now() - (isNaN(since) ? Date.now() : since.getTime());
     const message = String(e.message).slice(0, 250);
-    if (tries < MAX_TRIES) {
-      console.error(`[payments] paid but renewal failed (try ${tries}/${MAX_TRIES}), will retry`, p.reference, e);
+    if (failingFor < RETRY_FOR_MS) {
+      console.error(`[payments] paid but renewal failed (failing for ${Math.round(failingFor / 1000)}s), will retry`, p.reference, e);
       await prisma.payment.update({
         where: { id: p.id },
-        data: { status: p.status, paidAt: null, method: null, note: `RETRY ${tries}: ${message}` },
+        data: { status: p.status, paidAt: null, method: null, note: `RETRY since ${since.toISOString()}: ${message}` },
       });
       throw new Error(`Renewal failed, will retry: ${message}`);
     }
-    // Still failing: stop retrying and leave it for the team (GET /api/payment/all?attention=1).
+    // Still failing an hour later: stop retrying and leave it for the team (GET /api/payment/all?attention=1).
     console.error("[payments] ATTENTION: paid but renewal failed for good — apply it by hand", p.reference, e);
     await prisma.payment.update({
       where: { id: p.id },
-      data: { status: "error", note: `FAILED after ${tries} tries: ${message}` },
+      data: { status: "error", note: `FAILED since ${since.toISOString()}: ${message}` },
     });
     return "error";
   }
@@ -387,7 +389,10 @@ async function closeAttempt(reference, note) {
     const status = await settlePayment(reference).catch(() => null);
     return status === "paid" || status === "error" ? status : "open";
   }
-  // Dead when Wayl says it can't be paid any more, or when it has expired anyway (a few minutes' margin).
+  // Someone is paying on it right now: never dead, however old — wait for Wayl to finish it either way.
+  if (link?.status === "Processing") return "open";
+  // Dead when Wayl says it can't be paid any more, or — only when Wayl can't be asked — once it has
+  // expired anyway (a few minutes' margin).
   const expired = Date.now() - new Date(p.createdAt).getTime() > LINK_TTL_MS + 5 * 60 * 1000;
   if (!expired && (!link || link.open)) return "open";
 
