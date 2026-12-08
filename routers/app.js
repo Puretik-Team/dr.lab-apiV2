@@ -9,6 +9,7 @@ const { otpLimiter } = require("../middleware/rateLimit");
 const { appAuthLog, recordAuthError } = require("../middleware/appAuthLog");
 const newTestGroups = require("../helper/newTestGroups.json");
 const { uploadToLinode, linodeUrl } = require("../helper/uploadToLinode");
+const { canRenew } = require("../helper/payments");
 
 router.put("/update-client", clientAuth, async (req, res) => {
   try {
@@ -485,7 +486,10 @@ router.post("/user", clientAuth, async (req, res) => {
           username: req.user.username,
         };
 
-    res.status(200).json({ ...client, currentUser });
+    // Whether to show any renew / upgrade button: decided here, the app only follows it.
+    const renew = await canRenew(req.user).catch(() => false);
+
+    res.status(200).json({ ...client, currentUser, canRenew: renew });
   } catch (error) {
     console.error("Error removing device from user:", error);
     res.status(500).json({ error: "Could not get user data" });

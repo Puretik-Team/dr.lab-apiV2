@@ -3,15 +3,18 @@ const clientAuth = require("../middleware/clientAuth");
 const adminAuth = require("../middleware/adminAuth");
 const prisma = require("../prisma/prismaClient");
 const { waylReady, validSignature } = require("../helper/wayl");
-const { payablePlans, startPayment, settlePayment, cancelPayment } = require("../helper/payments");
+const { payablePlans, startPayment, settlePayment, cancelPayment, isOwner } = require("../helper/payments");
 
 /* Online plan renewal through Wayl. Mounted at /api/payment.
  *
- *   GET  /plans               (app)   plans the lab can buy + whether online payment is open to it
- *                                     (+ canPay: only the lab's owner can pay — start and cancel are owner-only)
+ *   GET  /plans               (app)   { screen, plans, selectedPlanId, client } — screen is what the app shows:
+ *                                     choose | owned | ownerOnly | unavailable (start and cancel are owner-only)
  *   POST /wayl/start          (app)   { planId } → { reference, url } — the app opens url in the browser
- *   GET  /wayl/status/:ref    (app)   settles with Wayl and returns { status, client }
- *   POST /wayl/cancel/:ref    (app)   the payer cancelled → { status: "cancelled" | "paid" | … , client }
+ *   GET  /wayl/status/:ref    (app)   settles with Wayl → { status, screen, final, client }
+ *   POST /wayl/cancel/:ref    (app)   the payer cancelled → { status, screen, final, client }
+ *
+ * Every decision is made here; the app only shows the screen it is given. Payment screens:
+ *   waiting | cancelled | failed | error | paidMonthly | paidFull — final = the app stops waiting.
  *   GET  /wayl/return                 where Wayl sends the browser after paying (a plain page)
  *   POST /wayl/webhook                Wayl's callback — see waylWebhook, mounted in index.js before express.json
  *   GET  /all                 (admin) payment attempts, newest first; ?attention=1 → only the ones the team
@@ -36,20 +39,27 @@ function origin(req) {
   return `${req.protocol}://${host}`;
 }
 
-/**
- * Only the lab's owner pays. Read from the database (not the token, which keeps the role it was issued
- * with). Legacy tokens (before staff accounts existed) are the owner, as everywhere else.
- */
-async function isOwner(user) {
-  if (user.isLegacyToken) return true;
-  const u = await prisma.user.findUnique({
-    where: { id: Number(user.id) },
-    select: { role: true, clientId: true },
-  });
-  return !!u && u.role === "owner" && u.clientId === Number(user.clientId);
+const OWNER_ONLY = { error: "Only the lab owner can pay", code: "OWNER_ONLY", screen: "ownerOnly" };
+
+const FINAL = ["paidMonthly", "paidFull", "failed", "error"];
+
+/** The screen for a payment in this status. On a cancel, a link Wayl had already closed reads as cancelled. */
+async function paymentScreen(reference, status, { cancelling = false } = {}) {
+  if (status === "paid") {
+    const p = await prisma.payment.findUnique({
+      where: { reference: String(reference) },
+      select: { Plan: { select: { type: true } } },
+    });
+    return p?.Plan?.type === "PAID" ? "paidFull" : "paidMonthly";
+  }
+  if (status === "failed" && cancelling) return "cancelled";
+  return { pending: "waiting", cancelled: "cancelled", failed: "failed", error: "error" }[status] || "waiting";
 }
 
-const OWNER_ONLY = { error: "Only the lab owner can pay", code: "OWNER_ONLY" };
+const paymentView = async (reference, status, clientId, opts) => {
+  const screen = await paymentScreen(reference, status, opts);
+  return { status, screen, final: FINAL.includes(screen), client: await clientView(clientId) };
+};
 
 const clientView = (clientId) =>
   prisma.client.findUnique({
@@ -65,7 +75,17 @@ router.get("/plans", clientAuth, async (req, res) => {
       clientView(clientId),
       isOwner(req.user),
     ]);
-    res.json({ enabled: waylReady(clientId), canPay, plans, client });
+    const screen =
+      client?.Plan?.type === "PAID"
+        ? "owned"
+        : !canPay
+          ? "ownerOnly"
+          : waylReady(clientId) && plans.length
+            ? "choose"
+            : "unavailable";
+    // Preselected: the lab's current plan if it can be bought, otherwise the first one.
+    const selectedPlanId = (plans.find((p) => p.id === client?.planId) || plans[0])?.id ?? null;
+    res.json({ screen, plans: screen === "choose" ? plans : [], selectedPlanId, client });
   } catch (error) {
     console.error("Error fetching payment plans:", error);
     res.status(500).json({ error: "Could not fetch plans" });
@@ -81,7 +101,7 @@ router.post("/wayl/start", clientAuth, async (req, res) => {
     return res.status(500).json({ error: "Could not open the payment page, try again shortly" });
   }
   if (!waylReady(clientId)) {
-    return res.status(400).json({ error: "Online payment is not available yet, please contact us" });
+    return res.status(400).json({ error: "Online payment is not available yet, please contact us", screen: "unavailable" });
   }
   const planId = parseInt(req.body?.planId);
   if (!planId) return res.status(400).json({ error: "Missing plan" });
@@ -95,7 +115,7 @@ router.post("/wayl/start", clientAuth, async (req, res) => {
       return res.status(400).json({ error: "This plan can't be paid online" });
     }
     if (error.code === "OWNS_FULL") {
-      return res.status(400).json({ error: "You already own the full version", code: "OWNS_FULL" });
+      return res.status(400).json({ error: "You already own the full version", code: "OWNS_FULL", screen: "owned" });
     }
     if (error.code === "STILL_OPEN") {
       return res.status(409).json({ error: "An earlier payment is still open, try again in a minute", code: "STILL_OPEN" });
@@ -116,10 +136,10 @@ router.get("/wayl/status/:reference", clientAuth, async (req, res) => {
   }
   if (!status) return res.status(404).json({ error: "Payment not found" });
   try {
-    res.json({ status, client: await clientView(clientId) });
+    res.json(await paymentView(req.params.reference, status, clientId));
   } catch (error) {
     console.error("[payment status]", error);
-    res.json({ status });
+    res.json({ status, screen: "waiting", final: false }); // ask again shortly
   }
 });
 
@@ -129,7 +149,7 @@ router.post("/wayl/cancel/:reference", clientAuth, async (req, res) => {
     if (!(await isOwner(req.user))) return res.status(403).json(OWNER_ONLY);
     const status = await cancelPayment(req.params.reference, clientId);
     if (!status) return res.status(404).json({ error: "Payment not found" });
-    res.json({ status, client: await clientView(clientId) });
+    res.json(await paymentView(req.params.reference, status, clientId, { cancelling: true }));
   } catch (error) {
     console.error("[payment cancel]", error);
     res.status(500).json({ error: "Could not cancel the payment" });

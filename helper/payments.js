@@ -64,6 +64,29 @@ async function payablePlans(clientId) {
   return plans.map((p) => (p.type === "SUBSCRIPTION" ? { ...p, ...next } : p));
 }
 
+/**
+ * Only the lab's owner pays. Read from the database (not the token, which keeps the role it was issued
+ * with). Legacy tokens (before staff accounts existed) are the owner, as everywhere else.
+ */
+async function isOwner(user) {
+  if (user.isLegacyToken) return true;
+  const u = await prisma.user.findUnique({
+    where: { id: Number(user.id) },
+    select: { role: true, clientId: true },
+  });
+  return !!u && u.role === "owner" && u.clientId === Number(user.clientId);
+}
+
+/** Should the app show this person a way to renew / upgrade? Owner of a lab that doesn't own the full system. */
+async function canRenew(user) {
+  const client = await prisma.client.findUnique({
+    where: { id: Number(user.clientId) },
+    select: { Plan: { select: { type: true } } },
+  });
+  if (!client || client.Plan?.type === "PAID") return false;
+  return isOwner(user);
+}
+
 /** Thrown inside the renewal when the lab already owns the full system. */
 class AlreadyOwned extends Error {}
 
@@ -390,4 +413,6 @@ module.exports = {
   settlePayment,
   cancelPayment,
   closeOpenAttempts,
+  isOwner,
+  canRenew,
 };
