@@ -125,7 +125,6 @@ router.post("/verify-otp", appAuthLog, async (req, res) => {
   const authLog = res.locals.appAuth;
   try {
     const { otp, phone, device } = req.body ?? {};
-    const MASTER_OTP = "000000";
 
     if (!otp || !phone) {
       authLog.outcome = "missing_phone_or_otp";
@@ -149,22 +148,20 @@ router.post("/verify-otp", appAuthLog, async (req, res) => {
     authLog.userId = user.id;
     authLog.clientId = user.clientId;
     authLog.stage = "validate_otp";
-    if (user.otp !== parseInt(otp) && otp !== MASTER_OTP) {
+    if (user.otp !== parseInt(otp)) {
       authLog.outcome = "invalid_otp";
       return res.status(400).json({ error: "Invalid OTP" });
     }
 
-    if (otp !== MASTER_OTP) {
-      const otpCreationTime = user.otpCreatedAt;
-      const currentTime = new Date();
-      const diffInMinutes = (currentTime - otpCreationTime) / (1000 * 60);
+    const otpCreationTime = user.otpCreatedAt;
+    const currentTime = new Date();
+    const diffInMinutes = (currentTime - otpCreationTime) / (1000 * 60);
 
-      if (diffInMinutes > 30) {
-        authLog.outcome = "expired_otp";
-        return res.status(400).json({
-          error: "OTP expired. Please register again.",
-        });
-      }
+    if (diffInMinutes > 30) {
+      authLog.outcome = "expired_otp";
+      return res.status(400).json({
+        error: "OTP expired. Please register again.",
+      });
     }
 
     authLog.stage = "lookup_client";
