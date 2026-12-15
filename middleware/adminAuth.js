@@ -15,6 +15,8 @@ const adminAuth = (req, res, next) => {
         return res.sendStatus(403);
       }
     }
+    // Lab (customer) tokens are signed with the same secret, so a valid signature alone doesn't make an admin.
+    if (user.type !== "admin") return res.sendStatus(403);
     req.user = user;
     next();
   });

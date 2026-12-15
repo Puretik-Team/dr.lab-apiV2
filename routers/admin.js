@@ -43,6 +43,7 @@ router.post("/login", async (req, res) => {
         {
           id: admin.id,
           username: admin.username,
+          type: "admin", // required by middleware/adminAuth.js
         },
         JWT_SECRET,
         { expiresIn: "1y" }
