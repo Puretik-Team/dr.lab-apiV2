@@ -14,25 +14,26 @@ const adminSelect = {
   createdAt: true,
 };
 
-router.post("/register", async (req, res) => {
-  const { name, username, password } = req.body;
-  try {
-    if (!username || !password) {
-      return res.status(400).json({ error: "Username and password are required" });
-    }
-    const hashedPassword = await bcrypt.hash(password, 10);
-    const admin = await prisma.admin.create({
-      data: { name, username, password: hashedPassword },
-      select: adminSelect,
-    });
-    res.json(admin);
-  } catch (error) {
-    if (error.code === "P2002") {
-      return res.status(400).json({ error: "Username already exists" });
-    }
-    res.status(500).json({ error: error.message });
-  }
-});
+// Disabled for now. Add adminAuth before turning it back on.
+// router.post("/register", async (req, res) => {
+//   const { name, username, password } = req.body;
+//   try {
+//     if (!username || !password) {
+//       return res.status(400).json({ error: "Username and password are required" });
+//     }
+//     const hashedPassword = await bcrypt.hash(password, 10);
+//     const admin = await prisma.admin.create({
+//       data: { name, username, password: hashedPassword },
+//       select: adminSelect,
+//     });
+//     res.json(admin);
+//   } catch (error) {
+//     if (error.code === "P2002") {
+//       return res.status(400).json({ error: "Username already exists" });
+//     }
+//     res.status(500).json({ error: error.message });
+//   }
+// });
 
 router.post("/login", async (req, res) => {
   const { username, password } = req.body;
