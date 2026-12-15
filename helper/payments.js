@@ -3,6 +3,15 @@ const dayjs = require("dayjs");
 const prisma = require("../prisma/prismaClient");
 const { LINK_TTL_MS, createLink, linkStatus, invalidateLink, invalidateIfPending } = require("./wayl");
 
+/** One JSON line per payment step (grep "payment_event"). Ids, amounts and states only: never a phone, token, link url or secret. */
+function logPayment(stage, fields = {}) {
+  try {
+    console.log(JSON.stringify({ event: "payment_event", timestamp: new Date().toISOString(), stage, ...fields }));
+  } catch {
+    // logging must never break a payment
+  }
+}
+
 /* Online plan renewal (Wayl). Two steps, both safe to repeat:
  *
  *   startPayment(clientId, planId, origin) → a Payment row ("pending") + a Wayl link to open.
@@ -216,7 +225,10 @@ async function startPayment(clientId, planId, origin) {
       r.amount === plan.price &&
       Date.now() - new Date(r.createdAt).getTime() < REUSE_FOR_MS
   );
-  if (open) return reuse(open);
+  if (open) {
+    logPayment("link_reused", { clientId, reference: open.reference, planId: open.planId, amount: open.amount });
+    return reuse(open);
+  }
   if (recent.some(beingMade)) throw new StillOpen();
 
   // Any other link still open (another plan, or too old to reuse) is closed on Wayl first, so only one
@@ -250,8 +262,10 @@ async function startPayment(clientId, planId, origin) {
       webhookUrl: `${origin}/api/payment/wayl/webhook`,
     });
     await prisma.payment.update({ where: { id: payment.id }, data: { waylId: link.id, url: link.url } });
+    logPayment("link_created", { clientId, reference, planId: plan.id, amount: plan.price, outcome: "created" });
     return { reference, url: link.url, amount: plan.price, reused: false };
   } catch (e) {
+    logPayment("link_failed", { clientId, reference, planId: plan.id, amount: plan.price, outcome: "failed", errorType: e?.name, httpStatus: e?.status });
     await prisma.payment.update({
       where: { id: payment.id },
       data: { status: "failed", note: String(e.message).slice(0, 300) },
@@ -280,6 +294,7 @@ async function settlePayment(reference, clientId) {
       where: { id: p.id, status: "pending" },
       data: { status: "failed", note: `Wayl: ${s.status}` },
     });
+    logPayment("link_closed", { clientId: p.clientId, reference: p.reference, planId: p.planId, amount: p.amount, waylStatus: s.status, outcome: "failed" });
     return "failed";
   }
   if (!s.paid) return "pending";
@@ -325,9 +340,11 @@ async function settlePayment(reference, clientId) {
     if (boughtFull) {
       closeOpenAttempts(p.clientId).catch((e) => console.error("[payments] could not close open links", p.clientId, e));
     }
+    logPayment("paid", { clientId: p.clientId, reference: p.reference, planId: p.planId, amount: p.amount, method: s.method || undefined, boughtFull, outcome: "plan_applied" });
     return "paid";
   } catch (e) {
     if (e instanceof AlreadyOwned) {
+      logPayment("paid", { clientId: p.clientId, reference: p.reference, planId: p.planId, amount: p.amount, method: s.method || undefined, outcome: "already_owned" });
       // Final: nothing to apply. Left as "error" for the team to see.
       console.warn("[payments] paid after the lab already owned the full system", p.reference);
       await prisma.payment.update({
@@ -343,6 +360,7 @@ async function settlePayment(reference, clientId) {
     const failingFor = Date.now() - (isNaN(since) ? Date.now() : since.getTime());
     const message = String(e.message).slice(0, 250);
     if (failingFor < RETRY_FOR_MS) {
+      logPayment("renewal_retry", { clientId: p.clientId, reference: p.reference, planId: p.planId, amount: p.amount, failingForSec: Math.round(failingFor / 1000), errorType: e?.name, outcome: "will_retry" });
       console.error(`[payments] paid but renewal failed (failing for ${Math.round(failingFor / 1000)}s), will retry`, p.reference, e);
       await prisma.payment.update({
         where: { id: p.id },
@@ -351,6 +369,7 @@ async function settlePayment(reference, clientId) {
       throw new Error(`Renewal failed, will retry: ${message}`);
     }
     // Still failing an hour later: stop retrying and leave it for the team (GET /api/payment/all?attention=1).
+    logPayment("renewal_failed", { clientId: p.clientId, reference: p.reference, planId: p.planId, amount: p.amount, errorType: e?.name, outcome: "needs_manual_fix" });
     console.error("[payments] ATTENTION: paid but renewal failed for good — apply it by hand", p.reference, e);
     await prisma.payment.update({
       where: { id: p.id },
@@ -459,4 +478,5 @@ module.exports = {
   isOwner,
   canRenew,
   isAlreadyOwned,
+  logPayment,
 };

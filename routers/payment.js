@@ -3,7 +3,7 @@ const clientAuth = require("../middleware/clientAuth");
 const adminAuth = require("../middleware/adminAuth");
 const prisma = require("../prisma/prismaClient");
 const { waylReady, validSignature } = require("../helper/wayl");
-const { payablePlans, startPayment, settlePayment, cancelPayment, isOwner, isAlreadyOwned } = require("../helper/payments");
+const { payablePlans, startPayment, settlePayment, cancelPayment, isOwner, isAlreadyOwned, logPayment } = require("../helper/payments");
 
 /* Online plan renewal through Wayl. Mounted at /api/payment.
  *
@@ -100,22 +100,37 @@ router.get("/plans", clientAuth, async (req, res) => {
 router.post("/wayl/start", clientAuth, async (req, res) => {
   const clientId = parseInt(req.user.clientId);
   try {
-    if (!(await isOwner(req.user))) return res.status(403).json(OWNER_ONLY);
+    if (!(await isOwner(req.user))) {
+      logPayment("start", { clientId, outcome: "owner_only" });
+      return res.status(403).json(OWNER_ONLY);
+    }
   } catch (error) {
+    logPayment("start", { clientId, outcome: "failed", errorType: error?.name });
     console.error("[payment start] owner check", error);
     return res.status(500).json({ error: "Could not open the payment page, try again shortly" });
   }
   if (!waylReady(clientId)) {
+    logPayment("start", { clientId, outcome: "unavailable" });
     return res.status(400).json({ error: "Online payment is not available yet, please contact us", screen: "unavailable" });
   }
   const planId = parseInt(req.body?.planId);
-  if (!planId) return res.status(400).json({ error: "Missing plan" });
+  if (!planId) {
+    logPayment("start", { clientId, outcome: "missing_plan" });
+    return res.status(400).json({ error: "Missing plan" });
+  }
   const base = origin(req);
-  if (!base) return res.status(500).json({ error: "Online payment is not available yet, please contact us" });
+  if (!base) {
+    logPayment("start", { clientId, planId, outcome: "no_public_url" });
+    return res.status(500).json({ error: "Online payment is not available yet, please contact us" });
+  }
 
   try {
-    res.json(await startPayment(clientId, planId, base));
+    const started = await startPayment(clientId, planId, base);
+    if (started.alreadyPaid) logPayment("start", { clientId, planId, reference: started.reference, outcome: "already_paid" });
+    res.json(started);
   } catch (error) {
+    const refused = error.message === "bad plan" ? "bad_plan" : ["OWNS_FULL", "STILL_OPEN"].includes(error.code) ? error.code.toLowerCase() : null;
+    if (refused) logPayment("start", { clientId, planId, outcome: refused });
     if (error.message === "bad plan") {
       return res.status(400).json({ error: "This plan can't be paid online" });
     }
@@ -125,6 +140,7 @@ router.post("/wayl/start", clientAuth, async (req, res) => {
     if (error.code === "STILL_OPEN") {
       return res.status(409).json({ error: "An earlier payment is still open, try again in a minute", code: "STILL_OPEN" });
     }
+    logPayment("start", { clientId, planId, outcome: "failed", errorType: error?.name });
     console.error("[payment start]", error);
     res.status(502).json({ error: "Could not open the payment page, try again shortly" });
   }
@@ -139,9 +155,14 @@ router.get("/wayl/status/:reference", clientAuth, async (req, res) => {
     console.error("[payment status]", error);
     status = "pending"; // Wayl unreachable: the app asks again shortly
   }
-  if (!status) return res.status(404).json({ error: "Payment not found" });
+  if (!status) {
+    logPayment("status", { clientId, reference: req.params.reference, outcome: "not_found" });
+    return res.status(404).json({ error: "Payment not found" });
+  }
   try {
-    res.json(await paymentView(req.params.reference, status, clientId));
+    const view = await paymentView(req.params.reference, status, clientId);
+    if (view.final) logPayment("status", { clientId, reference: req.params.reference, status, screen: view.screen, outcome: "final" });
+    res.json(view);
   } catch (error) {
     console.error("[payment status]", error);
     res.json({ status, screen: "waiting", final: false }); // ask again shortly
@@ -154,7 +175,9 @@ router.post("/wayl/cancel/:reference", clientAuth, async (req, res) => {
     if (!(await isOwner(req.user))) return res.status(403).json(OWNER_ONLY);
     const status = await cancelPayment(req.params.reference, clientId);
     if (!status) return res.status(404).json({ error: "Payment not found" });
-    res.json(await paymentView(req.params.reference, status, clientId, { cancelling: true }));
+    const view = await paymentView(req.params.reference, status, clientId, { cancelling: true });
+    logPayment("cancel", { clientId, reference: req.params.reference, status, screen: view.screen, outcome: view.screen });
+    res.json(view);
   } catch (error) {
     console.error("[payment cancel]", error);
     res.status(500).json({ error: "Could not cancel the payment" });
@@ -195,6 +218,7 @@ router.get("/wayl/return", async (req, res) => {
     if (status === "paid" && p?.Plan?.type === "PAID") status = "paidFull";
     if (status === "error" && isAlreadyOwned(p)) status = "ownedAlready";
   }
+  logPayment("return", { reference: reference || undefined, status, outcome: status });
   const [title, text] = RETURN_TEXT[status] || RETURN_TEXT.pending;
   res
     .status(200)
@@ -215,6 +239,7 @@ h1{font-size:22px;margin:0 0 12px}p{color:#555;line-height:1.7;margin:0}</style>
 async function waylWebhook(req, res) {
   const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from("");
   if (!validSignature(raw, req.get("x-wayl-signature-256"))) {
+    logPayment("webhook", { outcome: "bad_signature" });
     return res.status(401).json({ ok: false });
   }
   let reference = "";
@@ -225,8 +250,10 @@ async function waylWebhook(req, res) {
   }
   if (reference) {
     try {
-      await settlePayment(reference);
+      const status = await settlePayment(reference);
+      logPayment("webhook", { reference, status, outcome: "handled" });
     } catch (error) {
+      logPayment("webhook", { reference, outcome: "retry", errorType: error?.name });
       // Temporary error (Wayl unreachable…): not 2xx, so Wayl retries; the app's poll can settle it too.
       console.error("[wayl webhook]", reference, error);
       return res.status(503).json({ ok: false });
