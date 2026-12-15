@@ -68,6 +68,21 @@ async function call(path, { method = "GET", body, timeout = 20_000 } = {}) {
 }
 
 /**
+ * The checkout URL, opening in Arabic. Without ?lang= Wayl follows the payer's browser language (English on
+ * most PCs). Not in Wayl's docs, and the payer can still switch language on the page.
+ */
+function inArabic(url) {
+  if (!url) return url;
+  try {
+    const u = new URL(url);
+    u.searchParams.set("lang", "ar");
+    return u.toString();
+  } catch {
+    return url; // never lose a payable link over its language
+  }
+}
+
+/**
  * A checkout link for `total` IQD. Returns { id, url }.
  * `label` is what the payer sees; the link expires after an hour.
  */
@@ -88,7 +103,7 @@ async function createLink({ referenceId, total, label, redirectionUrl, webhookUr
       linkExpiresIn: LINK_EXPIRES_IN,
     },
   });
-  return { id: d?.id || null, url: d?.url };
+  return { id: d?.id || null, url: inArabic(d?.url) };
 }
 
 /** { paid, closed, open, status, method, completedAt } from a link as Wayl returns it. */
