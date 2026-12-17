@@ -1,5 +1,6 @@
 const express = require("express");
 const clientAuth = require("../middleware/clientAuth");
+const requirePaidPlan = require("../middleware/requirePaidPlan");
 const dayjs = require("dayjs");
 const generateToken = require("../helper/generateToken");
 const router = express.Router();
@@ -750,7 +751,7 @@ router.post("/devices/:id/rename", clientAuth, async (req, res) => {
   }
 });
 
-router.post("/upload-pdf", clientAuth, async (req, res) => {
+router.post("/upload-pdf", clientAuth, requirePaidPlan, async (req, res) => {
   try {
     const { phone } = req.body;
 
@@ -770,7 +771,7 @@ router.post("/upload-pdf", clientAuth, async (req, res) => {
   }
 });
 
-router.post("/whatsapp-message", clientAuth, async (req, res) => {
+router.post("/whatsapp-message", clientAuth, requirePaidPlan, async (req, res) => {
   const { phone, name } = req.body;
   const clientId = req.user.clientId;
   const client = await prisma.client.findUnique({
