@@ -1,6 +1,9 @@
 const { uploadToLinode } = require("./uploadToLinode");
 
 const sendOtp = async (phone, otpCode, countryCode = "964") => {
+  // Dev only: show the code in the terminal, so logging in doesn't depend on WhatsApp.
+  if (process.env.ISDEV === "true") console.log(`>>> LOGIN CODE for ${phone}: ${otpCode}`);
+
   let response;
   try {
     const phoneStr = String(phone);

@@ -4,8 +4,12 @@ const bcrypt = require("bcryptjs");
 const prisma = require("../prisma/prismaClient");
 const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
 const { closeOpenAttempts } = require("../helper/payments");
+const { whyCannotJoin, afterMove } = require("../helper/joinLab");
+const dayjs = require("dayjs");
 
 const router = express.Router();
+
+const oneMonthFromNow = () => dayjs().add(1, "month").toDate();
 
 router.get("/all", adminAuth, async (req, res) => {
   try {
@@ -121,8 +125,11 @@ router.post("/", adminAuth, async (req, res) => {
         address,
         device,
         planId: plan.id,
+        syncEnabled: plan.type !== "FREE", // sync is part of both paid plans
+        ...(plan.type === "SUBSCRIPTION" && { expiredAt: oneMonthFromNow() }),
       },
     });
+    await syncMaxDevicesToUserCount(newClient.id);
 
     res
       .status(200)
@@ -178,9 +185,15 @@ router.put("/:id", adminAuth, async (req, res) => {
       }
     }
 
+    // Sync follows the plan, only when the plan actually changes: support may have switched it off.
+    const planChanged = !!plan && plan.id !== existingClient.planId;
+
     const updatedClient = await prisma.client.update({
       where: { id: parseInt(id) },
       data: {
+        ...(planChanged && { syncEnabled: plan.type !== "FREE" }),
+        // A subscription without an end date counts as ended, so it would lock the lab at once.
+        ...(planChanged && plan.type === "SUBSCRIPTION" && { expiredAt: oneMonthFromNow() }),
         name,
         labName,
         phone,
@@ -193,6 +206,7 @@ router.put("/:id", adminAuth, async (req, res) => {
     });
 
     // console.log(updatedClient);
+    if (planChanged && plan.type !== "FREE") await syncMaxDevicesToUserCount(updatedClient.id);
 
     // Set to the full system: close any online payment link it still has open, so it can't be paid.
     if (type && plan?.type === "PAID") {
@@ -497,9 +511,15 @@ router.put("/users/:userId", adminAuth, async (req, res) => {
     if (clientId !== undefined) {
       const targetClient = await prisma.client.findUnique({
         where: { id: parseInt(clientId) },
+        include: { Plan: true },
       });
       if (!targetClient) {
         return res.status(400).json({ error: "Target lab not found" });
+      }
+      if (targetClient.id !== existingUser.clientId) {
+        // 400, not 403: the dashboard signs the admin out on 403.
+        const reason = await whyCannotJoin(existingUser, targetClient);
+        if (reason) return res.status(400).json({ error: reason, code: "SUBSCRIPTION_NEEDED" });
       }
     }
 
@@ -508,15 +528,14 @@ router.put("/users/:userId", adminAuth, async (req, res) => {
       data: {
         ...(name !== undefined ? { name } : {}),
         ...(role !== undefined ? { role } : {}),
-        ...(clientId !== undefined ? { clientId: parseInt(clientId) } : {}),
+        ...(clientId !== undefined
+          ? { clientId: parseInt(clientId), homeClientId: existingUser.homeClientId || existingUser.clientId }
+          : {}),
       },
     });
 
     if (clientId !== undefined && parseInt(clientId) !== existingUser.clientId) {
-      await Promise.all([
-        syncMaxDevicesToUserCount(existingUser.clientId),
-        syncMaxDevicesToUserCount(parseInt(clientId)),
-      ]);
+      await afterMove(existingUser, parseInt(clientId));
     }
 
     res.status(200).json({ message: "User updated" });

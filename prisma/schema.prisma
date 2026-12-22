@@ -253,6 +253,8 @@ model SyncVisitItemV2 {
   uuid            String
   visitUuid       String?
   test_id         Int?
+  // Set when the item uses one of the lab's own tests: test_id differs per PC, this does not.
+  testUuid        String?
   code            String?
   type            String?
   name_en         String?
@@ -263,6 +265,31 @@ model SyncVisitItemV2 {
   price_iqd       Int?
   meta_json       String?
   result_json     String?
+  updatedAt       DateTime
+  deletedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  serverUpdatedAt DateTime  @updatedAt
+
+  @@unique([clientId, uuid])
+  @@index([clientId, serverUpdatedAt])
+}
+
+// Tests a lab added itself. Built-in tests ship with the app and are never synced.
+model SyncCustomTest {
+  id              Int       @id @default(autoincrement())
+  clientId        Int
+  uuid            String
+  code            String?
+  type            String?
+  name_en         String?
+  name_ar         String?
+  sample_type     String?
+  unit            String?
+  ref_text        String?
+  meta_json       String?
+  price_iqd       Int?
+  is_active       Int?
+  version         String?
   updatedAt       DateTime
   deletedAt       DateTime?
   createdAt       DateTime  @default(now())

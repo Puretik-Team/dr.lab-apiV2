@@ -3,7 +3,8 @@ const clientAuth = require("../middleware/clientAuth");
 const adminAuth = require("../middleware/adminAuth");
 const prisma = require("../prisma/prismaClient");
 const { waylReady, validSignature } = require("../helper/wayl");
-const { payablePlans, startPayment, settlePayment, cancelPayment, isOwner, isAlreadyOwned, logPayment } = require("../helper/payments");
+const { payablePlans, startPayment, settlePayment, cancelPayment, isAlreadyOwned, logPayment } = require("../helper/payments");
+const { loadAccess } = require("../helper/accountAccess");
 
 /* Online plan renewal through Wayl. Mounted at /api/payment.
  *
@@ -74,12 +75,9 @@ const clientView = (clientId) =>
 
 router.get("/plans", clientAuth, async (req, res) => {
   try {
-    const clientId = parseInt(req.user.clientId);
-    const [plans, client, canPay] = await Promise.all([
-      payablePlans(clientId),
-      clientView(clientId),
-      isOwner(req.user),
-    ]);
+    // An account moved into another lab pays for its own lab, not the one it works in.
+    const { billingClientId: clientId, canPay } = await loadAccess(req.user);
+    const [plans, client] = await Promise.all([payablePlans(clientId), clientView(clientId)]);
     const screen =
       client?.Plan?.type === "PAID"
         ? "owned"
@@ -98,9 +96,11 @@ router.get("/plans", clientAuth, async (req, res) => {
 });
 
 router.post("/wayl/start", clientAuth, async (req, res) => {
-  const clientId = parseInt(req.user.clientId);
+  let clientId = parseInt(req.user.clientId);
   try {
-    if (!(await isOwner(req.user))) {
+    const account = await loadAccess(req.user);
+    clientId = account.billingClientId;
+    if (!account.canPay) {
       logPayment("start", { clientId, outcome: "owner_only" });
       return res.status(403).json(OWNER_ONLY);
     }
@@ -147,8 +147,14 @@ router.post("/wayl/start", clientAuth, async (req, res) => {
 });
 
 router.get("/wayl/status/:reference", clientAuth, async (req, res) => {
-  const clientId = parseInt(req.user.clientId);
+  let clientId;
   let status;
+  try {
+    clientId = (await loadAccess(req.user)).billingClientId;
+  } catch (error) {
+    console.error("[payment status]", error);
+    return res.status(500).json({ error: "Could not check the payment" });
+  }
   try {
     status = await settlePayment(req.params.reference, clientId);
   } catch (error) {
@@ -170,9 +176,9 @@ router.get("/wayl/status/:reference", clientAuth, async (req, res) => {
 });
 
 router.post("/wayl/cancel/:reference", clientAuth, async (req, res) => {
-  const clientId = parseInt(req.user.clientId);
   try {
-    if (!(await isOwner(req.user))) return res.status(403).json(OWNER_ONLY);
+    const { billingClientId: clientId, canPay } = await loadAccess(req.user);
+    if (!canPay) return res.status(403).json(OWNER_ONLY);
     const status = await cancelPayment(req.params.reference, clientId);
     if (!status) return res.status(404).json({ error: "Payment not found" });
     const view = await paymentView(req.params.reference, status, clientId, { cancelling: true });

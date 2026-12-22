@@ -9,7 +9,21 @@ const { otpLimiter } = require("../middleware/rateLimit");
 const { appAuthLog, recordAuthError } = require("../middleware/appAuthLog");
 const newTestGroups = require("../helper/newTestGroups.json");
 const { uploadToLinode, linodeUrl } = require("../helper/uploadToLinode");
-const { canRenew } = require("../helper/payments");
+const { requireSubscription, requirePaidPlan } = require("../middleware/requireSubscription");
+const { loadAccess } = require("../helper/accountAccess");
+const { subscriptionState } = require("../helper/subscription");
+const { freeDevicePlace } = require("../helper/devicePlace");
+const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
+
+const isText = (value) => typeof value === "string" && value.trim() !== "";
+
+// The oldest desktop version still allowed (MIN_APP_VERSION, like 1.3.0). Older apps show "Update required".
+// Unset or unreadable means nobody is forced. No login: the app asks before anyone signs in.
+router.get("/version", (req, res) => {
+  const min = String(process.env.MIN_APP_VERSION || "").trim();
+  if (min && !/^\d+\.\d+\.\d+$/.test(min)) console.error("MIN_APP_VERSION must look like 1.3.0, got:", min);
+  res.json({ minVersion: /^\d+\.\d+\.\d+$/.test(min) ? min : null });
+});
 
 router.put("/update-client", clientAuth, async (req, res) => {
   try {
@@ -131,6 +145,10 @@ router.post("/verify-otp", appAuthLog, async (req, res) => {
       return res
         .status(400)
         .json({ error: "OTP and phone number are required" });
+    }
+    if (!isText(phone) || !/^\d+$/.test(["string", "number"].includes(typeof otp) ? String(otp).trim() : "")) {
+      authLog.outcome = "invalid_phone_or_otp";
+      return res.status(400).json({ error: "Enter a valid phone number and code" });
     }
 
     authLog.stage = "lookup_user";
@@ -329,11 +347,9 @@ router.post("/logout", clientAuth, async (req, res) => {
       });
     }
 
-    // Logout only ends the session token — it does NOT revoke the device.
-    // A device stays authorized to sync until the user explicitly revokes it
-    // from the Devices settings page (POST /app/devices/:id/revoke). This
-    // matches how a normal "log out" should behave: signing out to switch
-    // accounts or restart the app shouldn't require re-authorizing the PC.
+    // Signing out frees this PC's place in the lab, so the user can sign in on another PC. It does not
+    // revoke the PC: signing in here again takes a free place as usual.
+    await freeDevicePlace({ clientId: req.user.clientId, deviceId: req.user.deviceId });
 
     res.json({ message: "Logout successful" });
   } catch (error) {
@@ -397,7 +413,8 @@ router.post("/user/v2", clientAuth, async (req, res) => {
           username: req.user.username,
         };
 
-    res.status(200).json({ ...client, currentUser });
+    const { password, otp, otpCount, otpCreatedAt, ...appClient } = client;
+    res.status(200).json({ ...appClient, currentUser });
   } catch (error) {
     console.error("Error removing device from user:", error);
     res.status(500).json({ error: "Could not get user data" });
@@ -483,10 +500,34 @@ router.post("/user", clientAuth, async (req, res) => {
           username: req.user.username,
         };
 
-    // Whether to show any renew / upgrade button: decided here, the app only follows it.
-    const renew = await canRenew(req.user).catch(() => false);
+    // What the account may do and whether to show a renew button: decided here, the app only follows it.
+    // On failure the field is left out and the app keeps the last answer it had.
+    const account = await loadAccess(req.user).catch((error) => {
+      console.error("Could not load account access:", error);
+      return null;
+    });
 
-    res.status(200).json({ ...client, currentUser, canRenew: renew });
+    const { password, otp, otpCount, otpCreatedAt, ...appClient } = client;
+    res.status(200).json({
+      ...appClient,
+      // A token without a device can't sync until the next login on that PC.
+      syncEnabled: !!client.syncEnabled && !!req.user.deviceId,
+      currentUser,
+      canRenew: account?.canRenew ?? false,
+      canLeaveLab: account?.canLeaveLab,
+      ...(account && {
+        // The account's own plan, also while it works in someone else's lab.
+        Plan: account.billingLab.Plan,
+        expiredAt: account.billingLab.expiredAt,
+        subscription: {
+          access: account.access,
+          reason: account.reason,
+          expiredAt: account.expiredAt,
+          endsAt: account.endsAt,
+          serverTime: new Date().toISOString(),
+        },
+      }),
+    });
   } catch (error) {
     console.error("Error removing device from user:", error);
     res.status(500).json({ error: "Could not get user data" });
@@ -497,6 +538,11 @@ router.post("/login", appAuthLog, otpLimiter, async (req, res) => {
   const authLog = res.locals.appAuth;
   const { phone, password, device, platform, code, name, labName, email, address } =
     req.body ?? {};
+
+  if (!isText(phone)) {
+    authLog.outcome = "invalid_phone";
+    return res.status(400).json({ error: "Enter a valid phone number" });
+  }
 
   try {
     authLog.stage = "lookup_user";
@@ -623,13 +669,17 @@ router.post("/login", appAuthLog, otpLimiter, async (req, res) => {
 // Self-service "leave this lab" — called by the desktop app when an
 // operator who was manually attached to a different lab's Client (support
 // does this by hand — see User.homeClientId) wants to go back to the lab
-// they actually belong to. This does NOT revoke the device: it's the same
+// they actually belong to. This does NOT revoke the device, it only frees its place: it's the same
 // operator on the same machine, just routed back to their home client.
 // Legacy accounts (isLegacyToken — the Client row itself is the login
 // identity, pre-User) have no such concept, since a Client can't be
 // reassigned to another Client; they just release the single-device lock.
 router.post("/leave-lab", clientAuth, async (req, res) => {
   try {
+    if (!(await loadAccess(req.user)).canLeaveLab) {
+      return res.status(403).json({ error: "The owner can't leave their own lab", code: "OWNER_CANNOT_LEAVE" });
+    }
+
     if (req.user.isLegacyToken) {
       await prisma.client.update({
         where: { id: parseInt(req.user.clientId) },
@@ -652,6 +702,8 @@ router.post("/leave-lab", clientAuth, async (req, res) => {
         clientId: user.homeClientId || user.clientId,
       },
     });
+    await freeDevicePlace({ clientId: user.clientId, deviceId: req.user.deviceId });
+    await syncMaxDevicesToUserCount(user.clientId);
 
     res.status(200).json({ success: true });
   } catch (error) {
@@ -675,9 +727,29 @@ router.get("/users", clientAuth, async (req, res) => {
         isVerified: true,
         lastActive: true,
         createdAt: true,
+        homeClientId: true,
       },
     });
-    res.status(200).json({ users });
+    // Each account's subscription is that of its own lab, which can be another one than this.
+    const clientId = parseInt(req.user.clientId);
+    const labs = await prisma.client.findMany({
+      where: { id: { in: users.map((u) => u.homeClientId || clientId) } },
+      select: { id: true, expiredAt: true, Plan: true },
+    });
+    res.status(200).json({
+      users: users.map(({ homeClientId, ...user }) => {
+        const lab = labs.find((l) => l.id === (homeClientId || clientId));
+        const state = subscriptionState(lab);
+        const monthly = lab?.Plan?.type === "SUBSCRIPTION";
+        return {
+          ...user,
+          subscription: {
+            status: lab?.Plan?.type === "PAID" ? "full" : state,
+            expiredAt: monthly ? lab.expiredAt : null,
+          },
+        };
+      }),
+    });
   } catch (error) {
     console.error("Error listing lab users:", error);
     res.status(500).json({ error: "Could not list users" });
@@ -750,7 +822,7 @@ router.post("/devices/:id/rename", clientAuth, async (req, res) => {
   }
 });
 
-router.post("/upload-pdf", clientAuth, async (req, res) => {
+router.post("/upload-pdf", clientAuth, requirePaidPlan, async (req, res) => {
   try {
     const { phone } = req.body;
 
@@ -770,7 +842,7 @@ router.post("/upload-pdf", clientAuth, async (req, res) => {
   }
 });
 
-router.post("/whatsapp-message", clientAuth, async (req, res) => {
+router.post("/whatsapp-message", clientAuth, requirePaidPlan, async (req, res) => {
   const { phone, name } = req.body;
   const clientId = req.user.clientId;
   const client = await prisma.client.findUnique({
@@ -823,7 +895,7 @@ router.post("/whatsapp-message", clientAuth, async (req, res) => {
 // Report-template catalog the desktop app lists in its design picker. Only
 // published designs; configJson is the app's own template format and is
 // re-normalized by the app on download.
-router.get("/templates", clientAuth, async (req, res) => {
+router.get("/templates", clientAuth, requireSubscription, async (req, res) => {
   try {
     const templates = await prisma.template.findMany({
       where: { isPublished: true },

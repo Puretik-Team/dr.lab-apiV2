@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const dayjs = require("dayjs");
 const prisma = require("../prisma/prismaClient");
+const { syncMaxDevicesToUserCount } = require("./syncMaxDevices");
 const { LINK_TTL_MS, createLink, linkStatus, invalidateLink, invalidateIfPending } = require("./wayl");
 
 /** One JSON line per payment step (grep "payment_event"). Ids, amounts and states only: never a phone, token, link url or secret. */
@@ -84,16 +85,6 @@ async function isOwner(user) {
     select: { role: true, clientId: true },
   });
   return !!u && u.role === "owner" && u.clientId === Number(user.clientId);
-}
-
-/** Should the app show this person a way to renew / upgrade? Owner of a lab that doesn't own the full system. */
-async function canRenew(user) {
-  const client = await prisma.client.findUnique({
-    where: { id: Number(user.clientId) },
-    select: { Plan: { select: { type: true } } },
-  });
-  if (!client || client.Plan?.type === "PAID") return false;
-  return isOwner(user);
 }
 
 /** Thrown inside the renewal when the lab already owns the full system. */
@@ -327,7 +318,8 @@ async function settlePayment(reference, clientId) {
       // PAID: the full system, owned — no expiry. SUBSCRIPTION: one more month (see nextExpiry).
       const expiredAt = plan.type === "PAID" ? null : nextExpiry(client).until;
       boughtFull = plan.type === "PAID";
-      await tx.client.update({ where: { id: p.clientId }, data: { planId: p.planId, expiredAt } });
+      // Sync is part of both paid plans.
+      await tx.client.update({ where: { id: p.clientId }, data: { planId: p.planId, expiredAt, syncEnabled: true } });
       const invoice = await tx.invoice.create({
         data: { clientId: p.clientId, planId: p.planId, type: "UPDATE", price: p.amount },
       });
@@ -336,6 +328,8 @@ async function settlePayment(reference, clientId) {
         data: { invoiceId: invoice.id, note: `Wayl ${p.reference}${s.method ? ` · ${s.method}` : ""}` },
       });
     });
+    // One device slot per account. The payment is applied either way.
+    await syncMaxDevicesToUserCount(p.clientId).catch((e) => console.error("[payments] could not set device slots", p.clientId, e));
     // Owns the full system now: any other link of this lab that could still be paid is closed at once.
     if (boughtFull) {
       closeOpenAttempts(p.clientId).catch((e) => console.error("[payments] could not close open links", p.clientId, e));
@@ -476,7 +470,6 @@ module.exports = {
   cancelPayment,
   closeOpenAttempts,
   isOwner,
-  canRenew,
   isAlreadyOwned,
   logPayment,
 };

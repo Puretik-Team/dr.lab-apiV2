@@ -4,6 +4,9 @@ const adminAuth = require("../middleware/adminAuth");
 const prisma = require("../prisma/prismaClient");
 const { parsePaging } = require("./paging");
 const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
+const { accountHolder } = require("../helper/ownLab");
+const { subscriptionState } = require("../helper/subscription");
+const { whyCannotJoin, afterMove } = require("../helper/joinLab");
 
 const router = express.Router();
 
@@ -88,7 +91,7 @@ router.get("/stats", adminAuth, async (req, res) => {
   }
 });
 
-// POST /api/dashboard/users — creates a new operator under an existing lab.
+// POST /api/dashboard/users — adds a user to an existing lab. Two users may share a lab only when both are subscribed.
 // There's no admin "create operator" endpoint yet in routers/client.js
 // (only list/update/revoke-device for ones that already exist), so this
 // fills that gap without touching that file.
@@ -100,11 +103,37 @@ router.post("/", adminAuth, async (req, res) => {
       return res.status(400).json({ error: "Name, phone and lab are required" });
     }
 
-    const client = await prisma.client.findUnique({ where: { id: parseInt(clientId) } });
+    const client = await prisma.client.findUnique({ where: { id: parseInt(clientId) }, include: { Plan: true } });
     if (!client) return res.status(400).json({ error: "Laboratory not found" });
 
-    const existingPhone = await prisma.user.findUnique({ where: { phone } });
-    if (existingPhone) return res.status(400).json({ error: "Phone number already exists" });
+    // Someone who already has an account joins with it, when both sides are subscribed.
+    const existing = await prisma.user.findUnique({ where: { phone } });
+    if (existing) {
+      if (existing.clientId === client.id) return res.status(400).json({ error: "This user is already in this lab" });
+      const reason = await whyCannotJoin(existing, client);
+      if (reason) return res.status(400).json({ error: reason, code: "SUBSCRIPTION_NEEDED" });
+      const moved = await prisma.user.update({
+        where: { id: existing.id },
+        data: { clientId: client.id, homeClientId: existing.homeClientId || existing.clientId, ...(role && { role }) },
+        select: userSelect,
+      });
+      await afterMove(existing, client.id);
+      return res.status(200).json({ message: "User added", data: moved });
+    }
+
+    // A new account has no subscription yet, so only the lab's own account holder can be created here.
+    const [owners, others] = await Promise.all([
+      prisma.user.findMany({ where: { homeClientId: client.id, role: "owner" } }),
+      prisma.user.count({ where: { clientId: client.id } }),
+    ]);
+    const account = { id: Infinity, name, phone, role: role || "operator" };
+    const isHolder = accountHolder(client, [...owners, account]) === account;
+    if (!isHolder || (others > 0 && subscriptionState(client) !== "active")) {
+      return res.status(400).json({
+        error: "This person must register in the app and subscribe before being added to a lab",
+        code: "SUBSCRIPTION_NEEDED",
+      });
+    }
 
     if (username) {
       const existingUsername = await prisma.user.findUnique({ where: { username } });
@@ -119,7 +148,7 @@ router.post("/", adminAuth, async (req, res) => {
         homeClientId: client.id,
         username: username || null,
         password: password ? await bcrypt.hash(password, 10) : null,
-        role: role || "operator",
+        role: account.role,
       },
       select: userSelect,
     });

@@ -1,4 +1,5 @@
 const prisma = require("../prisma/prismaClient");
+const { loadAccess } = require("../helper/accountAccess");
 
 // Runs AFTER clientAuth. Sync routes only — never retrofit onto legacy
 // endpoints, whose tokens have no deviceId. Enforces per-request device
@@ -22,6 +23,17 @@ const deviceAuth = async (req, res, next) => {
     }
     if (device.revokedAt) {
       return res.status(401).json({ error: "DEVICE_REVOKED" });
+    }
+    // 402, never 401: the app disarms sync on 401, and unsynced changes must stay queued until renewal.
+    const { access, reason, canSync } = await loadAccess(req.user);
+    if (access === "blocked") {
+      return res
+        .status(402)
+        .json({ error: "Your subscription has ended", code: "SUBSCRIPTION_EXPIRED", reason });
+    }
+    // The account may work, but the lab it works in is free or has ended.
+    if (!canSync) {
+      return res.status(402).json({ error: "Sync needs a subscription for this lab too", code: "PLAN_REQUIRED" });
     }
     if (!device.Client.syncEnabled || !device.Client.active) {
       return res.status(403).json({ error: "SYNC_NOT_ENABLED" });

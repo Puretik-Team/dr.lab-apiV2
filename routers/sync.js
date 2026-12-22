@@ -41,6 +41,7 @@ const TABLES = {
     fields: [
       "visitUuid",
       "test_id",
+      "testUuid",
       "code",
       "type",
       "name_en",
@@ -51,6 +52,23 @@ const TABLES = {
       "price_iqd",
       "meta_json",
       "result_json",
+    ],
+  },
+  // The tests a lab added itself (tests_catalog on the PC). Built-in tests are the same everywhere.
+  custom_tests: {
+    model: "syncCustomTest",
+    fields: [
+      "code",
+      "type",
+      "name_en",
+      "name_ar",
+      "sample_type",
+      "unit",
+      "ref_text",
+      "meta_json",
+      "price_iqd",
+      "is_active",
+      "version",
     ],
   },
   tests: {
@@ -85,6 +103,8 @@ function clampTimestamp(value, clientId) {
   }
   return parsed;
 }
+
+const isUuid = (value) => typeof value === "string" && value.length > 0 && value.length <= 64;
 
 function pickFields(row, allowed) {
   const out = {};
@@ -128,12 +148,19 @@ router.post("/push", clientAuth, deviceAuth, syncLimiter, async (req, res) => {
 
       const existing = await model.findUnique({
         where: { clientId_uuid: { clientId, uuid: row.uuid } },
-        select: { updatedAt: true },
+        select: { updatedAt: true, ...(table === "visit_item_v2" && { testUuid: true }) },
       });
 
       // Last-write-wins: ties keep the stored row (deterministic), and
       // retries of already-applied pushes are naturally idempotent.
       if (existing && existing.updatedAt >= updatedAt) {
+        // Items sent before custom tests had an id: add only that, never the older data.
+        if (table === "visit_item_v2" && isUuid(row.testUuid) && !existing.testUuid) {
+          await model.update({
+            where: { clientId_uuid: { clientId, uuid: row.uuid } },
+            data: { testUuid: row.testUuid },
+          });
+        }
         skipped.push(row.uuid);
         continue;
       }
@@ -175,21 +202,30 @@ router.get("/pull", clientAuth, deviceAuth, syncLimiter, async (req, res) => {
     }
 
     const model = prisma[config.model];
-    const rows = await model.findMany({
-      where: { clientId, serverUpdatedAt: { gt: sinceDate } },
+    // "Later than or equal": rows saved in the same millisecond as the last one received must not be missed.
+    // The PC ignores the ones it already has.
+    let rows = await model.findMany({
+      where: { clientId, serverUpdatedAt: { gte: sinceDate } },
       orderBy: { serverUpdatedAt: "asc" },
       take: limit,
     });
+    const hasMore = rows.length === limit;
+
+    let next = rows[rows.length - 1]?.serverUpdatedAt;
+    if (hasMore && rows[0].serverUpdatedAt.getTime() === next.getTime()) {
+      // A whole page from one millisecond would come back forever: send all of it and move past it.
+      rows = await model.findMany({ where: { clientId, serverUpdatedAt: next } });
+      next = new Date(next.getTime() + 1);
+    }
 
     // Strip server-internal fields; the desktop client keys everything by uuid.
     const payload = rows.map(({ id, clientId: _c, ...rest }) => rest);
-    const nextCursor =
-      rows.length > 0 ? rows[rows.length - 1].serverUpdatedAt.toISOString() : since || null;
+    const nextCursor = next ? next.toISOString() : since || null;
 
     res.status(200).json({
       rows: payload,
       nextCursor,
-      hasMore: rows.length === limit,
+      hasMore,
       serverTime: new Date().toISOString(),
     });
   } catch (error) {
