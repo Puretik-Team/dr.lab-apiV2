@@ -11,4 +11,24 @@ async function freeDevicePlace({ clientId, deviceId, machineId }) {
   });
 }
 
-module.exports = { freeDevicePlace };
+/**
+ * Gives a PC its place in a synced lab. Returns { device }, or { error: "revoked" | "limit" } when it can't have one.
+ */
+async function takeDevicePlace(client, machineId) {
+  const existing = await prisma.device.findUnique({
+    where: { clientId_machineId: { clientId: client.id, machineId } },
+  });
+  if (existing?.revokedAt) return { error: "revoked" };
+  if (!existing) {
+    const taken = await prisma.device.count({ where: { clientId: client.id, revokedAt: null } });
+    if (taken >= client.maxDevices) return { error: "limit" };
+  }
+  const device = await prisma.device.upsert({
+    where: { clientId_machineId: { clientId: client.id, machineId } },
+    create: { clientId: client.id, machineId, platform: client.platform, lastSeenAt: new Date() },
+    update: { lastSeenAt: new Date() },
+  });
+  return { device };
+}
+
+module.exports = { freeDevicePlace, takeDevicePlace };

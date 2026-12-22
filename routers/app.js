@@ -12,9 +12,9 @@ const { uploadToLinode, linodeUrl } = require("../helper/uploadToLinode");
 const { requireSubscription, requirePaidPlan } = require("../middleware/requireSubscription");
 const { loadAccess } = require("../helper/accountAccess");
 const { subscriptionState } = require("../helper/subscription");
-const { freeDevicePlace } = require("../helper/devicePlace");
+const { freeDevicePlace, takeDevicePlace } = require("../helper/devicePlace");
 const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
-const { desktopVersionOf } = require("../helper/desktopVersion");
+const { desktopVersionOf, isAtLeast } = require("../helper/desktopVersion");
 
 // After 5 wrong codes, the account can't sign in or ask for a code until 24 hours after its last code was sent.
 const MAX_WRONG_CODES = 5;
@@ -230,40 +230,20 @@ router.post("/verify-otp", appAuthLog, async (req, res) => {
     let deviceRecord = null;
     if (client.syncEnabled && device) {
       authLog.stage = "check_device";
-      const existingDevice = await prisma.device.findUnique({
-        where: { clientId_machineId: { clientId: client.id, machineId: device } },
-      });
-
-      if (existingDevice?.revokedAt) {
+      const placed = await takeDevicePlace(client, device);
+      if (placed.error === "revoked") {
         authLog.outcome = "device_revoked";
         return res.status(403).json({
           error: "This device has been revoked. Contact the account owner.",
         });
       }
-
-      if (!existingDevice) {
-        const activeCount = await prisma.device.count({
-          where: { clientId: client.id, revokedAt: null },
+      if (placed.error === "limit") {
+        authLog.outcome = "device_limit_reached";
+        return res.status(403).json({
+          error: `Device limit reached (${client.maxDevices}). Revoke another device first.`,
         });
-        if (activeCount >= client.maxDevices) {
-          authLog.outcome = "device_limit_reached";
-          return res.status(403).json({
-            error: `Device limit reached (${client.maxDevices}). Revoke another device first.`,
-          });
-        }
       }
-
-      authLog.stage = "save_device";
-      deviceRecord = await prisma.device.upsert({
-        where: { clientId_machineId: { clientId: client.id, machineId: device } },
-        create: {
-          clientId: client.id,
-          machineId: device,
-          platform: client.platform,
-          lastSeenAt: new Date(),
-        },
-        update: { lastSeenAt: new Date() },
-      });
+      deviceRecord = placed.device;
     }
 
     authLog.stage = "update_user";
@@ -562,11 +542,25 @@ router.post("/user", clientAuth, async (req, res) => {
       return null;
     });
 
+    // Sync was switched on after this PC signed in, for example by paying: give the PC its place and a new
+    // session now, so it syncs without signing in again. Only from 1.3.0: older apps can't keep the session.
+    let token;
+    const keepsSession = isAtLeast(appVersion, "1.3.0");
+    if (client.syncEnabled && !req.user.deviceId && !req.user.isLegacyToken && req.user.device && account?.canSync && keepsSession) {
+      const placed = await takeDevicePlace(client, req.user.device).catch((error) => {
+        console.error("Could not give the PC a sync place:", error);
+        return {};
+      });
+      const user = placed.device && (await prisma.user.findUnique({ where: { id: Number(req.user.id) } }));
+      if (user) token = generateToken({ ...user, device: req.user.device }, { deviceId: placed.device.id });
+    }
+
     const { password, otp, otpCount, otpCreatedAt, ...appClient } = client;
     res.status(200).json({
       ...appClient,
-      // A token without a device can't sync until the next login on that PC.
-      syncEnabled: !!client.syncEnabled && !!req.user.deviceId,
+      // A token without a device can't sync until the next login on that PC, or until it saves `token`.
+      syncEnabled: !!client.syncEnabled && (!!req.user.deviceId || !!token),
+      ...(token && { token }),
       currentUser,
       canRenew: account?.canRenew ?? false,
       canLeaveLab: account?.canLeaveLab,
