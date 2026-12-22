@@ -398,7 +398,8 @@ router.post("/user/v2", clientAuth, async (req, res) => {
           username: req.user.username,
         };
 
-    res.status(200).json({ ...client, currentUser });
+    const { password, otp, otpCount, otpCreatedAt, ...appClient } = client;
+    res.status(200).json({ ...appClient, currentUser });
   } catch (error) {
     console.error("Error removing device from user:", error);
     res.status(500).json({ error: "Could not get user data" });
@@ -487,7 +488,8 @@ router.post("/user", clientAuth, async (req, res) => {
     // Whether to show any renew / upgrade button: decided here, the app only follows it.
     const renew = await canRenew(req.user).catch(() => false);
 
-    res.status(200).json({ ...client, currentUser, canRenew: renew });
+    const { password, otp, otpCount, otpCreatedAt, ...appClient } = client;
+    res.status(200).json({ ...appClient, currentUser, canRenew: renew });
   } catch (error) {
     console.error("Error removing device from user:", error);
     res.status(500).json({ error: "Could not get user data" });
