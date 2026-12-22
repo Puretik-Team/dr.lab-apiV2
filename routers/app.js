@@ -14,6 +14,7 @@ const { loadAccess } = require("../helper/accountAccess");
 const { subscriptionState } = require("../helper/subscription");
 const { freeDevicePlace } = require("../helper/devicePlace");
 const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
+const { desktopVersionOf } = require("../helper/desktopVersion");
 
 // After 5 wrong codes, the account can't sign in or ask for a code until 24 hours after its last code was sent.
 const MAX_WRONG_CODES = 5;
@@ -433,6 +434,13 @@ router.post("/user/v2", clientAuth, async (req, res) => {
       }
     }
 
+    // The desktop version this lab last opened the app with.
+    const appVersion = desktopVersionOf(req);
+    if (appVersion && appVersion !== client.appVersion) {
+      await prisma.client.update({ where: { id: client.id }, data: { appVersion } });
+      client.appVersion = appVersion;
+    }
+
     if (!client?.isTestUpdated) {
       client.testGroups = JSON.stringify(newTestGroups);
       await prisma.client.update({
@@ -529,6 +537,13 @@ router.post("/user", clientAuth, async (req, res) => {
           data: { lastActive: now.toISOString() },
         });
       }
+    }
+
+    // The desktop version this lab last opened the app with.
+    const appVersion = desktopVersionOf(req);
+    if (appVersion && appVersion !== client.appVersion) {
+      await prisma.client.update({ where: { id: client.id }, data: { appVersion } });
+      client.appVersion = appVersion;
     }
 
     const currentUser = req.user.isLegacyToken

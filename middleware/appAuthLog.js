@@ -1,11 +1,12 @@
 const { randomUUID } = require("node:crypto");
+const { desktopVersionOf } = require("../helper/desktopVersion");
 
 function appAuthLog(req, res, next) {
   const startedAt = Date.now();
   const requestId = randomUUID();
   const { phone, device } = req.body ?? {};
   const phoneDigits = typeof phone === "string" ? phone.replace(/\D/g, "") : "";
-  const desktopVersion = req.get("user-agent")?.match(/\blab-beta\/(\d+\.\d+\.\d+)\b/)?.[1];
+  const desktopVersion = desktopVersionOf(req);
   const details = { stage: "received" };
 
   res.locals.appAuth = details;

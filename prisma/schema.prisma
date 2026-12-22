@@ -39,6 +39,8 @@ model Client {
   code             String?    @default("964")
   planId           Int
   lastActive       DateTime?
+  // The desktop version the lab last opened the app with, like 1.3.0. Null until it opens the app.
+  appVersion       String?
   isTestUpdated    Boolean?   @default(false)
   syncEnabled      Boolean    @default(false)
   maxDevices       Int        @default(1)

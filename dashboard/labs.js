@@ -34,6 +34,7 @@ const labSelect = {
   createdAt: true,
   expiredAt: true,
   lastActive: true,
+  appVersion: true,
   _count: { select: { users: true, devices: true } },
 };
 
