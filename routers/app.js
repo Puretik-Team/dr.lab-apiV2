@@ -15,6 +15,21 @@ const { subscriptionState } = require("../helper/subscription");
 const { freeDevicePlace } = require("../helper/devicePlace");
 const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
 
+// After 5 wrong codes, the account can't sign in or ask for a code until 24 hours after its last code was sent.
+const MAX_WRONG_CODES = 5;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const signInBlockedUntil = (user) => {
+  const until = user.otpCreatedAt && new Date(new Date(user.otpCreatedAt).getTime() + DAY_MS);
+  return user.otpCount >= MAX_WRONG_CODES && until > new Date() ? until : null;
+};
+const tooManyWrongCodes = (res, until) => {
+  const hours = Math.max(1, Math.ceil((until - Date.now()) / (60 * 60 * 1000)));
+  return res.status(429).json({
+    error: `Too many wrong codes. Please try again in ${hours} hour${hours === 1 ? "" : "s"}.`,
+    code: "TOO_MANY_TRIES",
+  });
+};
+
 const isText = (value) => typeof value === "string" && value.trim() !== "";
 
 // The oldest desktop version still allowed (MIN_APP_VERSION, like 1.3.0). Older apps show "Update required".
@@ -166,7 +181,27 @@ router.post("/verify-otp", appAuthLog, async (req, res) => {
     authLog.userId = user.id;
     authLog.clientId = user.clientId;
     authLog.stage = "validate_otp";
+    const blockedUntil = signInBlockedUntil(user);
+    if (blockedUntil) {
+      authLog.outcome = "too_many_wrong_otps";
+      return tooManyWrongCodes(res, blockedUntil);
+    }
+    if (!user.otp) {
+      authLog.outcome = "no_active_otp";
+      return res.status(400).json({ error: "This code is no longer valid. Please request a new code." });
+    }
     if (user.otp !== parseInt(otp)) {
+      // Each wrong code counts, also across new codes, so a code can't be guessed.
+      const { otpCount } = await prisma.user.update({
+        where: { id: user.id },
+        data: { otpCount: { increment: 1 } },
+        select: { otpCount: true },
+      });
+      if (otpCount >= MAX_WRONG_CODES) {
+        await prisma.user.update({ where: { id: user.id }, data: { otp: null } });
+        authLog.outcome = "too_many_wrong_otps";
+        return tooManyWrongCodes(res, signInBlockedUntil({ ...user, otpCount }));
+      }
       authLog.outcome = "invalid_otp";
       return res.status(400).json({ error: "Invalid OTP" });
     }
@@ -287,6 +322,12 @@ router.post("/resend-otp", appAuthLog, otpLimiter, async (req, res) => {
 
     authLog.userId = user.id;
     authLog.clientId = user.clientId;
+    const codeBlockedUntil = signInBlockedUntil(user);
+    if (codeBlockedUntil) {
+      authLog.outcome = "too_many_wrong_otps";
+      return tooManyWrongCodes(res, codeBlockedUntil);
+    }
+
     authLog.stage = "save_otp";
     const otp = Math.floor(100000 + Math.random() * 900000);
 
@@ -295,9 +336,8 @@ router.post("/resend-otp", appAuthLog, otpLimiter, async (req, res) => {
       data: {
         otp,
         otpCreatedAt: dayjs().toISOString(),
-        otpCount: {
-          increment: user.otpCount ?? 0,
-        },
+        // Wrong codes from more than 24 hours ago no longer count.
+        ...(!signInBlockedUntil({ ...user, otpCount: MAX_WRONG_CODES }) && { otpCount: 0 }),
       },
     });
 
@@ -641,6 +681,12 @@ router.post("/login", appAuthLog, otpLimiter, async (req, res) => {
       });
     }
 
+    const codeBlockedUntil = signInBlockedUntil(user);
+    if (codeBlockedUntil) {
+      authLog.outcome = "too_many_wrong_otps";
+      return tooManyWrongCodes(res, codeBlockedUntil);
+    }
+
     authLog.stage = "save_otp";
     const otp = Math.floor(100000 + Math.random() * 900000);
 
@@ -649,9 +695,8 @@ router.post("/login", appAuthLog, otpLimiter, async (req, res) => {
       data: {
         otp,
         otpCreatedAt: dayjs().toISOString(),
-        otpCount: {
-          increment: user.otpCount ?? 0,
-        },
+        // Wrong codes from more than 24 hours ago no longer count.
+        ...(!signInBlockedUntil({ ...user, otpCount: MAX_WRONG_CODES }) && { otpCount: 0 }),
       },
     });
 
