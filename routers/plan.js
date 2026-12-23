@@ -14,9 +14,21 @@ const planSelect = {
   createdAt: true,
 };
 
+// ?q= filters by name or type; ?counts=1 adds how many laboratories are on each plan (_count.clients).
 router.get("/all", adminAuth, async (req, res) => {
   try {
-    const plans = await prisma.plan.findMany();
+    const q = String(req.query.q || "").trim();
+    const plans = await prisma.plan.findMany({
+      where: q
+        ? {
+            OR: [
+              { name: { contains: q, mode: "insensitive" } },
+              ...["FREE", "PAID", "SUBSCRIPTION"].filter((t) => t.includes(q.toUpperCase())).map((type) => ({ type })),
+            ],
+          }
+        : undefined,
+      ...(req.query.counts && { include: { _count: { select: { clients: true } } } }),
+    });
     res.json(plans);
   } catch (error) {
     console.error("Error fetching plans:", error);

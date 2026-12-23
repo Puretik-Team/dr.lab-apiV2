@@ -63,6 +63,8 @@ const SORT_FIELDS = {
   labName: (dir) => ({ labName: dir }),
   users: (dir) => ({ users: { _count: dir } }),
   createdAt: (dir) => ({ createdAt: dir }),
+  // Labs that never opened the app (null) always go last.
+  lastActive: (dir) => [{ lastActive: { sort: dir, nulls: "last" } }, { labName: "asc" }],
 };
 
 // GET /api/dashboard/labs?take=&skip=&q=&status=&planType=&sortBy=&sortDir=

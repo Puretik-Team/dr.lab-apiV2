@@ -12,6 +12,7 @@ router.get("/all", adminAuth, async (req, res) => {
         id: true,
         type: true,
         price: true,
+        note: true,
         createdAt: true,
         client: {
           select: {
@@ -37,6 +38,61 @@ router.get("/all", adminAuth, async (req, res) => {
   }
 });
 
+// Paged, searchable list for the dashboard: ?take=&skip=&q=&type=  →  { data, total, stats }.
+// stats cover everything that matches the search, not just the page.
+router.get("/list", adminAuth, async (req, res) => {
+  try {
+    const take = Math.min(Math.max(parseInt(req.query.take) || 10, 1), 100);
+    const skip = Math.max(parseInt(req.query.skip) || 0, 0);
+    const q = String(req.query.q || "").trim();
+    const type = ["CREATE", "UPDATE", "SUPPORT"].includes(req.query.type) ? req.query.type : undefined;
+
+    const where = {
+      ...(type && { type }),
+      ...(q && {
+        OR: [
+          { client: { name: { contains: q, mode: "insensitive" } } },
+          { client: { labName: { contains: q, mode: "insensitive" } } },
+          { client: { phone: { contains: q, mode: "insensitive" } } },
+          { Plan: { name: { contains: q, mode: "insensitive" } } },
+          { note: { contains: q, mode: "insensitive" } },
+        ],
+      }),
+    };
+
+    const [data, total, revenue, byType] = await Promise.all([
+      prisma.invoice.findMany({
+        where,
+        take,
+        skip,
+        orderBy: { createdAt: "desc" },
+        select: {
+          id: true,
+          type: true,
+          price: true,
+          note: true,
+          createdAt: true,
+          client: { select: { id: true, name: true, labName: true } },
+          Plan: { select: { id: true, name: true, type: true } },
+        },
+      }),
+      prisma.invoice.count({ where }),
+      prisma.invoice.aggregate({ where, _sum: { price: true } }),
+      prisma.invoice.groupBy({ by: ["type"], where, _count: { _all: true } }),
+    ]);
+
+    const count = (t) => byType.find((row) => row.type === t)?._count._all || 0;
+    res.json({
+      data,
+      total,
+      stats: { revenue: revenue._sum.price || 0, create: count("CREATE"), update: count("UPDATE") },
+    });
+  } catch (error) {
+    console.error("Error listing invoices:", error);
+    res.status(500).json({ error: "Could not fetch invoices" });
+  }
+});
+
 router.get("/:id", adminAuth, async (req, res) => {
   try {
     const { id } = req.params;
@@ -46,6 +102,7 @@ router.get("/:id", adminAuth, async (req, res) => {
         id: true,
         type: true,
         price: true,
+        note: true,
         createdAt: true,
         client: {
           select: {
@@ -76,7 +133,7 @@ router.get("/:id", adminAuth, async (req, res) => {
 
 router.post("/", adminAuth, async (req, res) => {
   try {
-    const { type, price, clientId, planId } = req.body;
+    const { type, price, clientId, planId, note } = req.body;
 
     if (!clientId || !planId || !type) {
       return res.status(400).json({ error: "Missing required fields" });
@@ -101,7 +158,8 @@ router.post("/", adminAuth, async (req, res) => {
     const newInvoice = await prisma.invoice.create({
       data: {
         type,
-        price: price || plan.price,
+        price: price ?? plan.price,
+        note: note || null,
         client: {
           connect: { id: parseInt(clientId) }
         },
@@ -126,19 +184,21 @@ router.post("/", adminAuth, async (req, res) => {
 router.put("/:id", adminAuth, async (req, res) => {
   try {
     const { id } = req.params;
-    const { type, price, clientId, planId } = req.body;
+    const { type, price, clientId, planId, note } = req.body;
     const updatedInvoice = await prisma.invoice.update({
       where: { id: parseInt(id) },
       data: {
         type,
         price,
         clientId,
-        planId
+        planId,
+        note,
       },
       select: {
         id: true,
         type: true,
         price: true,
+        note: true,
         createdAt: true,
         client: {
           select: {

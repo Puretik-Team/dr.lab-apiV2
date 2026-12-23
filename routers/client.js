@@ -11,6 +11,12 @@ const router = express.Router();
 
 const oneMonthFromNow = () => dayjs().add(1, "month").toDate();
 
+/** The admin switched a lab onto a paid plan by hand: no money came in, so the invoice is free and says so. */
+const recordAdminActivation = (clientId, plan, type) =>
+  prisma.invoice.create({
+    data: { type, price: 0, note: "Activated by admin", clientId, planId: plan.id },
+  });
+
 router.get("/all", adminAuth, async (req, res) => {
   try {
     const take = parseInt(req.query.take || 10);
@@ -130,10 +136,11 @@ router.post("/", adminAuth, async (req, res) => {
       },
     });
     await syncMaxDevicesToUserCount(newClient.id);
+    if (plan.type !== "FREE") await recordAdminActivation(newClient.id, plan, "CREATE");
 
     res
       .status(200)
-      .json({ success: true, message: "client created successfully" });
+      .json({ success: true, message: "client created successfully", id: newClient.id });
   } catch (error) {
     console.error("Error creating client:", error);
     if (error.code === "P2002") {
@@ -206,7 +213,10 @@ router.put("/:id", adminAuth, async (req, res) => {
     });
 
     // console.log(updatedClient);
-    if (planChanged && plan.type !== "FREE") await syncMaxDevicesToUserCount(updatedClient.id);
+    if (planChanged && plan.type !== "FREE") {
+      await syncMaxDevicesToUserCount(updatedClient.id);
+      await recordAdminActivation(updatedClient.id, plan, "UPDATE");
+    }
 
     // Set to the full system: close any online payment link it still has open, so it can't be paid.
     if (type && plan?.type === "PAID") {

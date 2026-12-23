@@ -35,25 +35,57 @@ const adminSelect = {
 //   }
 // });
 
+// Admin login is two steps: password, then a one-time code.
+// TEST MODE: the code is always ADMIN_OTP_CODE (default "000000"). Replace
+// `expectedOtp` with a generated + delivered code before going live.
+const OTP_STEP_TTL = "5m";
+const expectedOtp = () => process.env.ADMIN_OTP_CODE || "000000";
+
 router.post("/login", async (req, res) => {
   const { username, password } = req.body;
   try {
     const admin = await prisma.admin.findUnique({ where: { username } });
     if (admin && (await bcrypt.compare(password, admin.password))) {
-      const token = jwt.sign(
-        {
-          id: admin.id,
-          username: admin.username,
-          type: "admin", // required by middleware/adminAuth.js
-        },
+      // Not a session token: adminAuth rejects it (type is "admin-otp").
+      const otpToken = jwt.sign(
+        { id: admin.id, username: admin.username, type: "admin-otp" },
         JWT_SECRET,
-        { expiresIn: "1y" }
+        { expiresIn: OTP_STEP_TTL }
       );
-
-      res.json({ message: "Login successful", token });
+      res.json({ message: "Verification code required", otpRequired: true, otpToken });
     } else {
       res.status(401).json({ error: "Invalid username or password" });
     }
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+router.post("/verify-otp", async (req, res) => {
+  const { otpToken, code } = req.body;
+  try {
+    let payload;
+    try {
+      payload = jwt.verify(otpToken, JWT_SECRET);
+    } catch {
+      return res.status(401).json({ error: "Verification expired. Please sign in again." });
+    }
+    if (payload.type !== "admin-otp") {
+      return res.status(401).json({ error: "Invalid verification step" });
+    }
+    if (String(code || "") !== expectedOtp()) {
+      return res.status(401).json({ error: "Invalid verification code" });
+    }
+    const token = jwt.sign(
+      {
+        id: payload.id,
+        username: payload.username,
+        type: "admin", // required by middleware/adminAuth.js
+      },
+      JWT_SECRET,
+      { expiresIn: "1y" }
+    );
+    res.json({ message: "Login successful", token });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }

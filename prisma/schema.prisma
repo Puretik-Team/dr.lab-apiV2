@@ -124,6 +124,8 @@ model Invoice {
   type      InvoiceType @default(CREATE)
   price     Float
   clientId  Int?
+  // Free text, e.g. "Activated by admin" when no payment came in.
+  note      String?
   createdAt DateTime    @default(now())
   client    Client?     @relation(fields: [clientId], references: [id])
   Plan      Plan        @relation(fields: [planId], references: [id])
