@@ -1,8 +1,12 @@
+const { testOtp } = require("./testOtp");
 const { uploadToLinode } = require("./uploadToLinode");
 
 const sendOtp = async (phone, otpCode, countryCode = "964") => {
   // Dev only: show the code in the terminal, so logging in doesn't depend on WhatsApp.
   if (process.env.ISDEV === "true") console.log(`>>> LOGIN CODE for ${phone}: ${otpCode}`);
+
+  // TEMPORARY: the test numbers are fake, so nothing is sent to them.
+  if (testOtp(phone)) return { outcome: "test_otp_not_sent" };
 
   let response;
   try {

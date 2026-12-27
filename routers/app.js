@@ -15,6 +15,7 @@ const { subscriptionState } = require("../helper/subscription");
 const { freeDevicePlace, takeDevicePlace } = require("../helper/devicePlace");
 const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
 const { desktopVersionOf, isAtLeast } = require("../helper/desktopVersion");
+const { testOtp } = require("../helper/testOtp");
 
 // After 5 wrong codes, the account can't sign in or ask for a code until 24 hours after its last code was sent.
 const MAX_WRONG_CODES = 5;
@@ -310,7 +311,7 @@ router.post("/resend-otp", appAuthLog, otpLimiter, async (req, res) => {
     }
 
     authLog.stage = "save_otp";
-    const otp = Math.floor(100000 + Math.random() * 900000);
+    const otp = testOtp(phone) || Math.floor(100000 + Math.random() * 900000);
 
     await prisma.user.update({
       where: { id: user.id },
@@ -697,7 +698,7 @@ router.post("/login", appAuthLog, otpLimiter, async (req, res) => {
     }
 
     authLog.stage = "save_otp";
-    const otp = Math.floor(100000 + Math.random() * 900000);
+    const otp = testOtp(phone) || Math.floor(100000 + Math.random() * 900000);
 
     await prisma.user.update({
       where: { id: user.id },
