@@ -7,6 +7,7 @@ const { closeOpenAttempts } = require("../helper/payments");
 const { whyCannotJoin, afterMove } = require("../helper/joinLab");
 const dayjs = require("dayjs");
 
+const { resetOtpLimit } = require("../middleware/rateLimit");
 const router = express.Router();
 
 const oneMonthFromNow = () => dayjs().add(1, "month").toDate();
@@ -565,7 +566,11 @@ router.post("/users/:userId/revoke-device", adminAuth, async (req, res) => {
     }
 
     await prisma.device.updateMany({
-      where: { userId, revokedAt: null },
+      // Places taken before the user was recorded on them are found by the user's PC.
+      where: {
+        revokedAt: null,
+        OR: [{ userId }, ...(user.device ? [{ clientId: user.clientId, machineId: user.device }] : [])],
+      },
       data: { revokedAt: new Date() },
     });
 
@@ -583,6 +588,24 @@ router.post("/users/:userId/revoke-device", adminAuth, async (req, res) => {
   } catch (error) {
     console.error("Error revoking user devices:", error);
     res.status(500).json({ error: "Could not revoke user devices" });
+  }
+});
+
+// Lets a blocked user sign in again: clears their wrong-code count, and the request limit.
+// The limit is counted by IP address, which isn't recorded per user, so it is cleared for everyone.
+router.post("/users/:userId/reset-otp", adminAuth, async (req, res) => {
+  try {
+    const userId = parseInt(req.params.userId);
+    const { count } = await prisma.user.updateMany({
+      where: { id: userId },
+      data: { otp: null, otpCount: 0, otpCreatedAt: null },
+    });
+    if (!count) return res.status(404).json({ error: "User not found" });
+    await resetOtpLimit();
+    res.status(200).json({ success: true });
+  } catch (error) {
+    console.error("Error resetting the login code limit:", error);
+    res.status(500).json({ error: "Could not reset the login code limit" });
   }
 });
 

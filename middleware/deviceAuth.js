@@ -38,6 +38,12 @@ const deviceAuth = async (req, res, next) => {
     if (!device.Client.syncEnabled || !device.Client.active) {
       return res.status(403).json({ error: "SYNC_NOT_ENABLED" });
     }
+    // Sync is between computers: nothing is sent or received until the lab has a second one signed in.
+    // Not 401, so the app keeps its changes queued.
+    const computers = await prisma.device.count({ where: { clientId: device.clientId, revokedAt: null } });
+    if (computers < 2) {
+      return res.status(409).json({ error: "Sync starts when a second computer signs in", code: "SECOND_DEVICE_NEEDED" });
+    }
 
     // Throttled lastSeen update — once per 5 minutes is plenty.
     if (!device.lastSeenAt || Date.now() - device.lastSeenAt.getTime() > 5 * 60 * 1000) {

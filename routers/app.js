@@ -12,7 +12,7 @@ const { uploadToLinode, linodeUrl } = require("../helper/uploadToLinode");
 const { requireSubscription, requirePaidPlan } = require("../middleware/requireSubscription");
 const { loadAccess } = require("../helper/accountAccess");
 const { subscriptionState } = require("../helper/subscription");
-const { freeDevicePlace, takeDevicePlace } = require("../helper/devicePlace");
+const { freeDevicePlace, takeDevicePlace, signedInElsewhere, SIGNED_IN_ELSEWHERE } = require("../helper/devicePlace");
 const { syncMaxDevicesToUserCount } = require("../helper/syncMaxDevices");
 const { desktopVersionOf, isAtLeast } = require("../helper/desktopVersion");
 const { testOtp } = require("../helper/testOtp");
@@ -231,7 +231,11 @@ router.post("/verify-otp", appAuthLog, async (req, res) => {
     let deviceRecord = null;
     if (client.syncEnabled && device) {
       authLog.stage = "check_device";
-      const placed = await takeDevicePlace(client, device);
+      const placed = await takeDevicePlace(client, device, user);
+      if (placed.error === "elsewhere") {
+        authLog.outcome = "signed_in_on_another_device";
+        return res.status(403).json(SIGNED_IN_ELSEWHERE);
+      }
       if (placed.error === "revoked") {
         authLog.outcome = "device_revoked";
         return res.status(403).json({
@@ -372,6 +376,7 @@ router.post("/logout", clientAuth, async (req, res) => {
     // Signing out frees this PC's place in the lab, so the user can sign in on another PC. It does not
     // revoke the PC: signing in here again takes a free place as usual.
     await freeDevicePlace({ clientId: req.user.clientId, deviceId: req.user.deviceId });
+    if (!req.user.isLegacyToken) await freeDevicePlace({ clientId: req.user.clientId, userId: req.user.id });
 
     res.json({ message: "Logout successful" });
   } catch (error) {
@@ -548,7 +553,8 @@ router.post("/user", clientAuth, async (req, res) => {
     let token;
     const keepsSession = isAtLeast(appVersion, "1.3.0");
     if (client.syncEnabled && !req.user.deviceId && !req.user.isLegacyToken && req.user.device && account?.canSync && keepsSession) {
-      const placed = await takeDevicePlace(client, req.user.device).catch((error) => {
+      const signedIn = await prisma.user.findUnique({ where: { id: Number(req.user.id) } });
+      const placed = await takeDevicePlace(client, req.user.device, signedIn).catch((error) => {
         console.error("Could not give the PC a sync place:", error);
         return {};
       });
@@ -690,6 +696,10 @@ router.post("/login", appAuthLog, otpLimiter, async (req, res) => {
           "This account is already logged in from another device. Please log out from the existing device first.",
       });
     }
+    if (client.syncEnabled && device && (await signedInElsewhere(client, device, user))) {
+      authLog.outcome = "signed_in_on_another_device";
+      return res.status(403).json(SIGNED_IN_ELSEWHERE);
+    }
 
     const codeBlockedUntil = signInBlockedUntil(user);
     if (codeBlockedUntil) {
@@ -750,14 +760,21 @@ router.post("/leave-lab", clientAuth, async (req, res) => {
       return res.status(404).json({ error: "User not found" });
     }
 
+    const home = await prisma.client.findUnique({
+      where: { id: user.homeClientId || user.clientId },
+      select: { phone: true },
+    });
     await prisma.user.update({
       where: { id: user.id },
       data: {
         device: null,
         clientId: user.homeClientId || user.clientId,
+        // Back in its own lab (the one with its phone), the account is that lab's owner again.
+        ...(home?.phone === user.phone && { role: "owner" }),
       },
     });
     await freeDevicePlace({ clientId: user.clientId, deviceId: req.user.deviceId });
+    await freeDevicePlace({ clientId: user.clientId, userId: user.id });
     await syncMaxDevicesToUserCount(user.clientId);
 
     res.status(200).json({ success: true });
